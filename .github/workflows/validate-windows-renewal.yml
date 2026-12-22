@@ -1,0 +1,39 @@
+name: Validate Windows certificate renewal
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/windows/**'
+      - '.github/workflows/validate-windows-renewal.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/windows/**'
+      - '.github/workflows/validate-windows-renewal.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  pester:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run offline renewal checks
+        working-directory: scripts/windows
+        shell: pwsh
+        run: |
+          Install-PSResource Pester -Version 5.7.1 -Scope CurrentUser -TrustRepository
+          Import-Module Pester -RequiredVersion 5.7.1
+          $config = New-PesterConfiguration
+          $config.Run.Path = '.\tests'
+          $config.Run.PassThru = $true
+          $config.CodeCoverage.Enabled = $true
+          $config.CodeCoverage.Path = '.\Invoke-KeyVaultCertRenewal.ps1'
+          $config.CodeCoverage.CoveragePercentTarget = 90
+          $result = Invoke-Pester -Configuration $config
+          if ($result.Result -ne 'Passed' -or !$result.TotalCount) { throw 'Renewal checks failed or no tests ran' }
+          if ($result.CodeCoverage.CoveragePercent -lt $config.CodeCoverage.CoveragePercentTarget.Value) {
+            throw 'Renewal command coverage is below 90%'
+          }

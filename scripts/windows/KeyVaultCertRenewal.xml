@@ -39,7 +39,7 @@
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>
+    <ExecutionTimeLimit>PT1H</ExecutionTimeLimit>
     <Priority>7</Priority>
     <RestartOnFailure>
       <Interval>PT1H</Interval>
@@ -49,7 +49,7 @@
   <Actions Context="Author">
     <Exec>
       <Command>powershell.exe</Command>
-      <Arguments>-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\CertRenewal\Invoke-KeyVaultCertRenewal.ps1"</Arguments>
+      <Arguments>-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\CertRenewal\Invoke-KeyVaultCertRenewal.ps1" -UseExitCodes</Arguments>
       <WorkingDirectory>C:\CertRenewal</WorkingDirectory>
     </Exec>
   </Actions>
