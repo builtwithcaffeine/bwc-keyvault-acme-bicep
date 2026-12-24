@@ -5,12 +5,19 @@ on:
     paths:
       - 'infra/**.bicep'
       - 'infra/**.bicepparam'
+      - 'infra/monitoring/*.kql'
+      - 'infra/**/bicepconfig.json'
+      - '.github/ps-rule.yaml'
       - '.github/workflows/validate-bicep.yml'
   push:
     branches: [main]
     paths:
       - 'infra/**.bicep'
       - 'infra/**.bicepparam'
+      - 'infra/monitoring/*.kql'
+      - 'infra/**/bicepconfig.json'
+      - '.github/ps-rule.yaml'
+      - '.github/workflows/validate-bicep.yml'
 
 concurrency:
   group: validate-bicep-${{ github.ref }}
@@ -22,22 +29,17 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bicep CLI
         run: az bicep install
 
-      - name: Build deployment entrypoints
-        run: |
-          set -euo pipefail
-          az bicep build --file infra/create/main.bicep --outfile /tmp/create.main.json
-          echo "✅ infra/create/main.bicep built successfully"
-          az bicep build --file infra/update/main.bicep --outfile /tmp/update.main.json
-          echo "✅ infra/update/main.bicep built successfully"
-
-      - name: Build every Bicep module
+      - name: Build deployment entrypoints and Bicep modules
         run: |
           set -euo pipefail
           status=0
@@ -46,7 +48,7 @@ jobs:
               echo "::error file=${file}::Bicep build failed"
               status=1
             fi
-          done < <(find infra -name '*.bicep' -print0)
+          done < <(find infra -type f -name '*.bicep' -print0)
           exit "$status"
 
       - name: Validate bicepparam files
@@ -54,17 +56,18 @@ jobs:
           set -euo pipefail
           status=0
           while IFS= read -r -d '' file; do
-            if ! az bicep build-params --file "$file" --outfile /tmp/"$(basename "$file").json" > /dev/null; then
+            if ! az bicep build-params --file "$file" --stdout > /dev/null; then
               echo "::error file=${file}::Bicep param build failed"
               status=1
             fi
-          done < <(find infra -name '*.bicepparam' -print0)
+          done < <(find infra -type f -name '*.bicepparam' -print0)
           exit "$status"
 
   on-failure:
     needs: [validate, psrule]
     if: failure() && github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       issues: write
     steps:
@@ -79,7 +82,7 @@ jobs:
               body: [
                 `The [Validate Bicep](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}) workflow failed on \`${context.ref}\` at ${context.sha}.`,
                 '',
-                'This means a merged change broke `bicep build` or `bicep build-params`. Investigate and fix before the next deployment.'
+                'Check the failed job and its logs before the next deployment.'
               ].join('\n'),
               labels: ['bug', 'bicep'],
               assignees: ['smoonlee']
@@ -87,15 +90,19 @@ jobs:
 
   psrule:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bicep CLI
         run: az bicep install
 
       # First-run tuning expected: continue-on-error until findings are triaged, then remove.
       - name: Analyze with PSRule for Azure
+        id: analyze
         uses: microsoft/ps-rule@46451b8f5258c41beb5ae69ed7190ccbba84112c # v2.9.0
         continue-on-error: true
         with:
@@ -104,3 +111,7 @@ jobs:
           baseline: 'Azure.Default'
           option: '.github/ps-rule.yaml'
           summary: true
+
+      - name: Flag advisory analysis failure
+        if: steps.analyze.outcome == 'failure'
+        run: echo "::warning::PSRule did not pass. Review the analysis logs and summary."

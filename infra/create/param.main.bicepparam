@@ -7,6 +7,18 @@ param location = 'westeurope'
 param locationShortCode = 'weu'
 param deployedBy = 'labadmin@builtwithcaffeine.cloud'
 
+// Optional dedicated renewal workspace, Windows/Linux DCR and workbook. VM onboarding is manual.
+param enableRenewalMonitoring = false
+param enableRenewalWorkbook = true
+// Set an existing Action Group ID OR provide recipients for a new group to enable alerts.
+param renewalActionGroupResourceId = ''
+param renewalAlertEmails = []
+// Optional on-call destination. Leave both empty to route Sev0 to the standard group.
+param renewalCriticalActionGroupResourceId = ''
+param renewalCriticalAlertEmails = []
+// Use the Computer values reported by AMA. Empty disables the 8-hour missing-run rule.
+param renewalExpectedComputers = []
+
 // Azure Subscription Id
 var subscriptionId = 'ecba0e28-5657-4e2b-a5f5-9c3873893d3b'
 

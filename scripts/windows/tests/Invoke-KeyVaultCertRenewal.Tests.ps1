@@ -169,6 +169,45 @@ BeforeAll {
   }
 }
 
+Describe 'Windows renewal schedule' {
+  BeforeAll {
+    [xml]$definition = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\KeyVaultCertRenewal.xml') -Raw
+    $task = $definition.Task
+  }
+
+  It 'schedules eight daily local windows three hours apart with independent jitter' {
+    $task.Triggers.ChildNodes.Where({ $_.NodeType -eq 'Element' }).Count | Should -Be 8
+    $starts = foreach ($trigger in $task.Triggers.CalendarTrigger) {
+      $trigger.Enabled | Should -Be 'true'
+      $trigger.ScheduleByDay.DaysInterval | Should -Be '1'
+      $trigger.RandomDelay | Should -Be 'PT30M'
+      $trigger.SelectSingleNode("*[local-name()='Repetition' or local-name()='EndBoundary']") | Should -BeNullOrEmpty
+      $trigger.StartBoundary | Should -Match 'T\d{2}:00:00$'
+      ([datetime]$trigger.StartBoundary).Hour
+    }
+    ($starts | Sort-Object) | Should -Be @(0, 3, 6, 9, 12, 15, 18, 21)
+  }
+
+  It 'keeps catch-up and failure retries without allowing overlapping renewals' {
+    $task.Settings.StartWhenAvailable | Should -Be 'true'
+    $task.Settings.RunOnlyIfNetworkAvailable | Should -Be 'true'
+    $task.Settings.MultipleInstancesPolicy | Should -Be 'IgnoreNew'
+    $task.Settings.ExecutionTimeLimit | Should -Be 'PT1H'
+    $task.Settings.RestartOnFailure.Interval | Should -Be 'PT1H'
+    $task.Settings.RestartOnFailure.Count | Should -Be '3'
+  }
+
+  It 'runs the renewal script as SYSTEM with exit codes and event reporting' {
+    $task.Principals.Principal.UserId | Should -Be 'S-1-5-18'
+    $task.Actions.Context | Should -Be $task.Principals.Principal.id
+    $task.Actions.Exec.Command | Should -Be 'powershell.exe'
+    $task.Actions.Exec.Arguments | Should -Match '-File "C:\\CertRenewal\\Invoke-KeyVaultCertRenewal\.ps1"'
+    $task.Actions.Exec.Arguments | Should -Match '\s-UseExitCodes\b'
+    $task.Actions.Exec.Arguments | Should -Match '\s-EventLog\b'
+    $task.Actions.Exec.Arguments | Should -Not -Match '\s-DryRun\b'
+  }
+}
+
 Describe 'Offline IIS renewal workflow' {
   BeforeAll {
     foreach ($name in 'Info', 'Warn', 'Detail', 'Success', 'Fail') {
@@ -252,16 +291,27 @@ Describe 'Offline IIS renewal workflow' {
       Invoke-RenewalRun -Options $script:options -RunTimer ([Diagnostics.Stopwatch]::StartNew()) `
         -Mutex ([Threading.Mutex]::new($false)) -JsonLog:$JsonLog -EventLog:$EventLog -NoBindingCreate:$NoBindingCreate 6>$null
     }
+    function Get-RenewalEventLog {
+      $script:eventSourceLog
+    }
+    function Register-RenewalEventSource {
+      $script:registrations++
+      $script:eventSourceLog = 'Application'
+    }
     function Write-RenewalEvent {
       param($Message, $Id, $Type)
       $script:event = @{ Message = $Message; Id = $Id; Type = $Type }
+      $script:events += $script:event
     }
   }
 
   BeforeEach {
     $script:report = $null
-    $script:renewalVersion = '2.0.0'
+    $script:renewalVersion = '2.1.0'
     $script:event = $null
+    $script:events = @()
+    $script:eventSourceLog = $null
+    $script:registrations = 0
     $script:LogDir = (New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString()))).FullName
     $script:LogFile = Join-Path $script:LogDir 'run.log'
     $script:originalTestPath = $env:Path
@@ -478,6 +528,38 @@ Describe 'Offline IIS renewal workflow' {
     } finally { $cert.Dispose() }
   }
 
+  It 'registers the event source only on first use and writes the first event' {
+    $script:options.DryRun = $true
+    Invoke-Fixture
+    $script:registrations | Should -Be 0
+    Invoke-Fixture -EventLog
+    $script:registrations | Should -Be 1
+    $script:events.Count | Should -Be 1
+    Invoke-Fixture -EventLog
+    $script:registrations | Should -Be 1
+    $script:events.Count | Should -Be 2
+  }
+
+  It 'leaves a conflicting event source untouched and preserves JSON reporting' {
+    $script:eventSourceLog = 'OtherLog'
+    Invoke-Fixture -EventLog -JsonLog
+    $script:registrations | Should -Be 0
+    $script:events.Count | Should -Be 0
+    $record = Get-Content (Join-Path $script:LogDir '*.jsonl') | ConvertFrom-Json
+    $record.Warnings | Should -BeGreaterThan 0
+    $record.Updated | Should -Be 1
+    $record.ExitCode | Should -Be 0
+  }
+
+  It 'does not mask a renewal failure when event source registration is denied' {
+    function Register-RenewalEventSource { throw 'Registration denied' }
+    $script:secretError = $true
+    { Invoke-Fixture -EventLog } | Should -Throw '*Failed to read secret*'
+    $script:events.Count | Should -Be 0
+    $script:report.Warnings | Should -BeGreaterThan 0
+    $script:report.ExitCode | Should -Be 4
+  }
+
   It 'shows the run ID only at startup and summary while retaining full file correlation' {
     $script:consoleLines = @()
     Mock Write-Host { $script:consoleLines += [string]$Object }
@@ -497,6 +579,12 @@ Describe 'Offline IIS renewal workflow' {
     $first = $script:event.Message | ConvertFrom-Json
     $script:event.Id | Should -Be 1000
     $first.TlsVerified | Should -Be 2
+    $first.KeyVaultName | Should -Be 'test-vault'
+    $first.Certificates.Count | Should -Be 1
+    $first.Certificates[0].Hostname | Should -Be 'api.contoso.com'
+    $first.Certificates[0].Status | Should -Be 'Updated'
+    $first.Certificates[0].TlsVerified | Should -BeTrue
+    $first.ErrorCategory | Should -BeNullOrEmpty
     $first.Version | Should -Be $script:renewalVersion
     ($first.StageMilliseconds.PSObject.Properties.Value | Measure-Object -Sum).Sum | Should -Be $first.DurationMs
     $first.StageMilliseconds.'Installing certificates' | Should -Not -BeNullOrEmpty
@@ -508,8 +596,25 @@ Describe 'Offline IIS renewal workflow' {
     $last.RunId | Should -Not -Be $first.RunId
     $last.RunId | Should -Be ($script:event.Message | ConvertFrom-Json).RunId
     $last.Unchanged | Should -Be 1
+    $last.Certificates[0].Status | Should -Be 'Unchanged'
+    $last.Certificates[0].TlsVerified | Should -BeFalse
     Get-Content $script:LogFile -Raw | Should -Match $first.RunId
     ($json -join '').Contains($script:secretValue) | Should -BeFalse
+  }
+
+  It 'retains the run outcome and expiry event when the full report exceeds the event limit' {
+    $script:options.KeyVaultName = 'test-vault'
+    Invoke-Fixture
+    $script:report.Certificates = @(foreach ($i in 1..400) {
+      @{ Hostname = "site-$i.contoso.com"; Status = 'Unchanged'; DaysRemaining = 30; TlsVerified = $false }
+    })
+    $script:report.Certificates[0].DaysRemaining = 5
+    Write-RenewalSummary -Summary $script:report -JsonLog -EventLog 6>$null 3>$null
+    $script:events.Id | Should -Be @(1000, 1004)
+    $script:events[0].Message.Length | Should -BeLessThan 30001
+    ($script:events[0].Message | ConvertFrom-Json).CertificatesOmitted | Should -Be 400
+    ($script:events[1].Message | ConvertFrom-Json).Certificate.Hostname | Should -Be 'site-1.contoso.com'
+    (Get-Content (Join-Path $script:LogDir '*.jsonl') | ConvertFrom-Json).Certificates.Count | Should -Be 400
   }
 
   It 'warns for unavailable reporting destinations without reversing a verified update' {
@@ -547,12 +652,16 @@ Describe 'Offline IIS renewal workflow' {
     { Invoke-Fixture -JsonLog -EventLog } | Should -Throw '*Failed to read secret*'
     $script:event.Id | Should -Be 1002
     ($script:event.Message | ConvertFrom-Json).ExitCode | Should -Be 4
+    ($script:event.Message | ConvertFrom-Json).ErrorCategory | Should -Be 'KeyVaultAccessFailed'
+    ($script:event.Message | ConvertFrom-Json).Certificates[0].Status | Should -Be 'Failed'
     $script:event.Message | Should -Not -Match 'private diagnostic'
     $script:secretError = $false
     $script:options.ServiceStatus = 'Stopped'
     Invoke-Fixture -JsonLog -EventLog
     (Get-Content $last) | Should -Be 'previous'
     $script:report.Outcome | Should -Be 'Pending activation'
+    $script:report.Certificates[0].Status | Should -Be 'PendingActivation'
+    $script:report.Certificates[0].TlsVerified | Should -BeFalse
   }
 
   It 'reports failed authentication before IIS and preserves the original error' {
@@ -560,6 +669,10 @@ Describe 'Offline IIS renewal workflow' {
     { Invoke-Fixture -Initialize -JsonLog -EventLog } | Should -Throw '*identity unavailable*'
     $record = $script:event.Message | ConvertFrom-Json
     $record.ExitCode | Should -Be 3
+    $record.ErrorCategory | Should -Be 'AuthenticationFailed'
+    $record.ErrorMessage | Should -Match 'Managed identity'
+    $script:event.Message | Should -Not -Match 'identity unavailable'
+    $record.Certificates.Count | Should -Be 0
     $record.Stage | Should -Be 'Authenticating to Azure'
     $record.Outcome | Should -Be 'Failed'
     Get-Content $script:LogFile -Raw | Should -Match 'Execution summary'
@@ -593,6 +706,9 @@ Describe 'Offline IIS renewal workflow' {
     { Invoke-Fixture } | Should -Throw '*rolled back*TLS verification failed*8443*'
     $script:report.ExitCode | Should -Be 8
     $script:report.Rollback | Should -Be 'Completed'
+    $script:report.ErrorCategory | Should -Be 'TlsVerificationFailed'
+    $script:report.Certificates[0].Status | Should -Be 'RolledBack'
+    $script:report.Certificates[0].TlsVerified | Should -BeFalse
     $script:probes.Count | Should -Be 4
     Get-Content $script:LogFile -Raw | Should -Match 'Updated: 0  Unchanged: 0  Skipped: 0  Failed: 1'
     $script:stores.My.Certificates.Thumbprint | Should -Be $script:oldFixture.Thumbprint
@@ -715,7 +831,11 @@ Describe 'Offline IIS renewal workflow' {
   It 'retains the import if restored TLS cannot be verified' {
     $script:badPort = 443
     $script:badRollback = $true
-    { Invoke-Fixture } | Should -Throw '*Rollback was incomplete*TLS verification failed*'
+    { Invoke-Fixture -EventLog } | Should -Throw '*Rollback was incomplete*TLS verification failed*'
+    $script:event.Id | Should -Be 1005
+    $script:event.Type | Should -Be 'Error'
+    ($script:event.Message | ConvertFrom-Json).ErrorCategory | Should -Be 'RollbackIncomplete'
+    $script:report.Certificates[0].Status | Should -Be 'RollbackIncomplete'
     $script:report.ExitCode | Should -Be 9
     $script:stores.My.Certificates.Thumbprint | Should -Contain $script:newThumb
   }
@@ -1229,6 +1349,7 @@ Describe 'Offline IIS renewal workflow' {
     $log = Get-Content $script:LogFile -Raw
     $log | Should -Match 'Discovered: 3  Updated: 0  Unchanged: 0  Skipped: 2  Failed: 0'
     $log | Should -Match 'Would update: 1'
+    $script:report.Certificates.Status | Should -Be @('WouldUpdate', 'Skipped', 'Skipped')
     $log | Should -Match 'ignoring -CentralCertStorePassword'
     $script:probes.Count | Should -Be 0
   }
@@ -1323,13 +1444,35 @@ Describe 'Offline IIS renewal workflow' {
     ($messages -join "`n") | Should -Match 'second message'
   }
 
-  It 'warns about a near-expiry certificate without reissuing it' {
-    $near = Get-TestCertificate 'api.contoso.com' -1 10
+  It 'reports expiry at <days> days once per hostname, not per port or preview' -ForEach @(
+    @{ days = 7; eventId = 1004; severity = 'Error' }
+    @{ days = 8; eventId = 1003; severity = 'Warning' }
+    @{ days = 14; eventId = 1003; severity = 'Warning' }
+    @{ days = 15; eventId = 0; severity = $null }
+  ) {
+    $near = Get-TestCertificate 'api.contoso.com' -1 $days
     try {
       $script:mockCertificates['api-contoso-com'] = [Convert]::ToBase64String($near.RawData)
       $script:stores.My.Add($near)
       foreach ($binding in $script:liveBindings) { $binding.certificateHash = $near.Thumbprint }
-      Invoke-Fixture
+      $script:options.DryRun = $true
+      Invoke-Fixture -EventLog
+      $script:events.Count | Should -Be 1
+      $script:events = @()
+      $script:options.DryRun = $false
+      Invoke-Fixture -EventLog -JsonLog
+      if (!$eventId) {
+        $script:events.Count | Should -Be 1
+        $script:event.Id | Should -Be 1000
+        return
+      }
+      $script:events.Id | Should -Be @(1001, $eventId)
+      $script:event.Type | Should -Be $severity
+      $alert = $script:event.Message | ConvertFrom-Json
+      $alert.RunId | Should -Be $script:report.RunId
+      $alert.Certificate.DaysRemaining | Should -Be $days
+      $alert.Certificate.Hostname | Should -Be 'api.contoso.com'
+      ([datetime]$alert.Certificate.ExpiresUtc).ToUniversalTime() | Should -Be $near.NotAfter.ToUniversalTime()
       Get-Content $script:LogFile -Raw | Should -Match 'check the ACME renewal job'
       @($script:mockAzCalls | Where-Object { $_[1] -eq 'secret' }).Count | Should -Be 0
     } finally { $near.Dispose() }

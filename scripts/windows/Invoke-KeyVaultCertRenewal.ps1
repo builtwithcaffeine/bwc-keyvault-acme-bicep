@@ -30,6 +30,10 @@
     Run iisreset after applying. Not normally needed - binding changes take effect
     immediately - but available for sites that cache certificates in-process.
 
+.PARAMETER MaintainAzureCli
+  Run the separate machine-wide Azure CLI maintenance job instead of renewing certificates.
+.PARAMETER ProbeCertificateName
+  Existing Key Vault certificate name for maintenance access checks (AZURE_CLI_PROBE_CERTIFICATE).
 .PARAMETER DryRun
     Report what would change without installing or binding anything.
 
@@ -52,9 +56,14 @@
 .PARAMETER JsonLog
     Append one structured run summary to the daily JSON Lines log.
 .PARAMETER EventLog
-    Write the run summary to the Windows Application log under KeyVaultCertRenewal.
+    Write the run summary and non-preview expiry alerts to the Windows Application
+    log. The KeyVaultCertRenewal source is registered automatically on first use.
 .PARAMETER UseExitCodes
     Return a stage-specific process exit code instead of rethrowing a failure.
+.PARAMETER MaintainAzureCli
+    Run the separate machine-wide Azure CLI maintenance workflow instead of IIS renewal.
+.PARAMETER ProbeCertificateName
+    Key Vault certificate name used for read-only maintenance checks.
 #>
 
 #Requires -RunAsAdministrator
@@ -78,6 +87,8 @@ param(
   [ValidateRange(1, 3650)][int]$CertificateRetentionDays = 30,
   [switch]$JsonLog,
   [switch]$EventLog,
+  [switch]$MaintainAzureCli,
+  [string]$ProbeCertificateName = $env:AZURE_CLI_PROBE_CERTIFICATE,
   [switch]$UseExitCodes,
   [switch]$DryRun
 )
@@ -214,6 +225,7 @@ function Invoke-CliLauncher {
   try {
     $start = $process.StartInfo
     $start.UseShellExecute = $false
+    $start.EnvironmentVariables['AZURE_AUTO_UPGRADE_ENABLE'] = 'false'
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
@@ -647,6 +659,7 @@ function Initialize-RenewalHost {
   param([string]$ClientId)
   Initialize-RenewalLog
   Step 'Checking Azure CLI' -FailureCode 2
+  if ($script:report) { $script:report.CliUnavailable = $true }
   if (-not (Get-Command az -CommandType Application -ErrorAction SilentlyContinue)) {
     Detail 'Azure CLI not on the current PATH; refreshing from machine and user settings'
     $env:Path = Get-RefreshedPath
@@ -660,6 +673,10 @@ function Initialize-RenewalHost {
     }
   }
   $azVersion = Get-AzureCliVersion
+  if ($script:report) {
+    $script:report.CliUnavailable = $false
+    $script:report.AzureCliVersion = $azVersion
+  }
   Success "Azure CLI Installed: $azVersion"
 
   # ---- Authenticating to Azure ------------------------------------------------
@@ -900,6 +917,17 @@ function Invoke-IisRenewal {
   $httpOnlyNames = $bindingSummary.HttpOnlyNames
   $Summary.Discovered = $allServerNames.Count
   $Summary.Skipped = $httpOnlyNames.Count
+  $results = @{}
+  $Summary.Certificates = @(foreach ($hostName in $allServerNames) {
+    $results[$hostName] = @{
+      Hostname = $hostName
+      Status = if ($hostName -in $httpOnlyNames) { 'Skipped' } else { 'NotChecked' }
+      ExpiresUtc = $null
+      DaysRemaining = $null
+      TlsVerified = $false
+    }
+    $results[$hostName]
+  })
   foreach ($hostName in $httpOnlyNames) {
     Warn "${hostName}: HTTP-only host, skipping; this script does not create HTTPS bindings"
   }
@@ -927,13 +955,15 @@ function Invoke-IisRenewal {
     if ($vaults.Count -gt 1) { Fail "Expected exactly one accessible Key Vault, found $($vaults.Count): $($vaults -join ', ')" }
     $KeyVaultName = $vaults[0]
   }
+  $Summary.KeyVaultName = $KeyVaultName
   Success "Using Key Vault: $KeyVaultName"
 
   function Get-MatchedCertificate {
     param(
       [Parameter(Mandatory)][string[]]$ServerNames,
       [Parameter(Mandatory)][string]$VaultName,
-      [string]$WildcardCertName
+      [string]$WildcardCertName,
+      [hashtable]$Results
     )
 
     $matched = @{}
@@ -968,8 +998,11 @@ function Invoke-IisRenewal {
     }
 
     foreach ($hostName in $ServerNames) {
+      $result = if ($Results) { $Results[$hostName] } else { @{} }
+      $result.Status = 'Failed'
       # Rejects anything that is not a plain host name
       if ($hostName -notmatch '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$') {
+        $result.Status = 'Skipped'
         Warn "Skipping malformed server name: $hostName"
         continue
       }
@@ -980,6 +1013,7 @@ function Invoke-IisRenewal {
       $cerResult = Get-VaultCertificateResult $certName
       if (!$cerResult) {
         if (!$WildcardCertName) {
+          $result.Status = 'Skipped'
           Warn "${hostName}: no certificate named '$certName' in $VaultName"
           continue
         }
@@ -1004,18 +1038,22 @@ function Invoke-IisRenewal {
         $dnsNames = @(Get-CertificateDnsName $vaultCert)
         if (-not (Test-CertificateCoversHost -DnsNames $dnsNames -HostName $hostName)) {
           if ($certName -eq $WildcardCertName) {
+            $result.Status = 'Skipped'
             Warn "Fallback certificate '$certName' does not cover ${hostName}; skipping this host"
             continue
           }
           Fail "Certificate '$certName' does not contain a DNS SAN covering '$hostName'"
         }
         $now = Get-Date
+        $result.ExpiresUtc = $vaultCert.NotAfter.ToUniversalTime().ToString('o')
+        $expiryDays = [int][math]::Ceiling(($vaultCert.NotAfter.ToUniversalTime() - $now.ToUniversalTime()).TotalDays)
+        $result.DaysRemaining = $expiryDays
         if ($vaultCert.NotBefore -gt $now -or $vaultCert.NotAfter -le $now) {
           Fail "Certificate '$certName' is not currently valid (valid from $($vaultCert.NotBefore) to $($vaultCert.NotAfter))"
         }
 
         Assert-TlsLeaf $vaultCert
-        $expiryDays = [int]([TimeSpan]($vaultCert.NotAfter - $now)).TotalDays
+        $result.Status = 'Matched'
         $matched[$hostName] = [PSCustomObject]@{
           CertName      = $certName
           SecretVersion = $secretVersion
@@ -1042,7 +1080,7 @@ function Invoke-IisRenewal {
 
   Step 'Matching certificates' -FailureCode 4
   $matched = Get-MatchedCertificate -ServerNames $serverNames -VaultName $KeyVaultName `
-    -WildcardCertName $WildcardCertificateName
+    -WildcardCertName $WildcardCertificateName -Results $results
   $Summary.Skipped = $Summary.Discovered - $matched.Count
 
   function Get-StaleCertificateHostname {
@@ -1088,14 +1126,12 @@ function Invoke-IisRenewal {
 
       if ($bound -and $present) {
         Info "${hostName}: up to date"
-        # An up-to-date copy of a near-expiry certificate means the ACME issuance side
-        # has not renewed it yet, which this script cannot fix
-        if ($wanted.Days -le $ExpiryWarningDays) {
-          Warn "$hostName expires in $($wanted.Days) days - check the ACME renewal job"
-        }
       } else {
         $staleHosts += $hostName
         Info "${hostName}: needs update"
+      }
+      if ($wanted.Days -le $ExpiryWarningDays) {
+        Warn "$hostName expires in $($wanted.Days) days - check the ACME renewal job"
       }
     }
     Success "$($staleHosts.Count) of $($Matched.Count) host(s) need a new certificate"
@@ -1109,6 +1145,10 @@ function Invoke-IisRenewal {
       -CcsPath $CcsPath -CcsSecurePassword $CcsSecurePassword)
   $Summary.Unchanged = $matched.Count - $staleHosts.Count
   $Summary.Pending = $staleHosts.Count
+  foreach ($hostName in $matched.Keys) {
+    $results[$hostName].Status = if ($hostName -notin $staleHosts) { 'Unchanged' }
+      elseif ($DryRun) { 'WouldUpdate' } else { 'Pending' }
+  }
   $canCleanup = $CleanupOldCertificates -and !$CcsPath -and !$DryRun -and $ServiceStatus -eq 'Running'
 
   if ($VerifyExistingCertificates -and $Summary.Unchanged) {
@@ -1122,8 +1162,12 @@ function Invoke-IisRenewal {
         $Summary.TlsVerified++
       } catch {
         $Summary.Unchanged--
+        $results[$binding.HostName].Status = 'Failed'
         throw
       }
+    }
+    foreach ($record in $Summary.Certificates) {
+      if ($record.Status -eq 'Unchanged') { $record.TlsVerified = $true }
     }
   }
 
@@ -1592,6 +1636,10 @@ function Invoke-IisRenewal {
 
   $Summary.Updated = $staleHosts.Count
   $Summary.Pending = 0
+  foreach ($hostName in $staleHosts) {
+    $results[$hostName].Status = if ($ServiceStatus -eq 'Running') { 'Updated' } else { 'PendingActivation' }
+    $results[$hostName].TlsVerified = $ServiceStatus -eq 'Running'
+  }
   if (!$CcsPath) { Set-RenewalOwnership -Matched $matched -Imported $importedThumbprints }
 
   # A backed-up CCS file is a private key in a password-protected container - useful for
@@ -1642,13 +1690,21 @@ function Invoke-IisRenewal {
   }
 }
 
+function Get-RenewalEventLog {
+  [Diagnostics.EventLog]::LogNameFromSourceName('KeyVaultCertRenewal', '.')
+}
+
+function Register-RenewalEventSource {
+  [CmdletBinding(SupportsShouldProcess)]
+  param()
+  if ($PSCmdlet.ShouldProcess('Application', 'Register KeyVaultCertRenewal event source')) {
+    [Diagnostics.EventLog]::CreateEventSource('KeyVaultCertRenewal', 'Application')
+  }
+}
+
 function Write-RenewalEvent {
   param([string]$Message, [int]$Id, [Diagnostics.EventLogEntryType]$Type)
-  $source = 'KeyVaultCertRenewal'
-  if ([Diagnostics.EventLog]::LogNameFromSourceName($source, '.') -ne 'Application') {
-    throw "Register the $source source in the Application log before using -EventLog."
-  }
-  [Diagnostics.EventLog]::WriteEntry($source, $Message, $Type, $Id)
+  [Diagnostics.EventLog]::WriteEntry('KeyVaultCertRenewal', $Message, $Type, $Id)
 }
 
 function Write-RenewalSummary {
@@ -1658,6 +1714,35 @@ function Write-RenewalSummary {
   $Summary.FinishedUtc = [datetime]::UtcNow.ToString('o')
   if ($Summary.Rollback -eq 'Incomplete') { $Summary.ExitCode = 9 }
   if ($Summary.ExitCode) {
+    # Use fixed descriptions only. Exceptions may contain CLI output or secret material.
+    $failure = switch ($Summary.ExitCode) {
+      2 { 'PrerequisiteFailed', 'Check host configuration, permissions and overlapping runs.' }
+      3 { 'AuthenticationFailed', 'Managed identity authentication failed.' }
+      4 { 'KeyVaultAccessFailed', 'Key Vault discovery or certificate or secret retrieval failed.' }
+      5 { 'CertificateValidationFailed', 'Certificate or PFX validation failed.' }
+      6 { 'InstallationFailed', 'Certificate installation or CCS publication failed.' }
+      7 { 'IisUpdateFailed', 'IIS binding, readback or restart failed.' }
+      8 { 'TlsVerificationFailed', 'The endpoint did not pass live TLS verification.' }
+      9 { 'RollbackIncomplete', 'Rollback was incomplete. Inspect bindings, stores and backups before retrying.' }
+      10 { 'ExecutionDeadline', 'The execution deadline or recovery reserve was reached.' }
+      default { 'RenewalFailed', 'Renewal failed. Check the local log using the run ID.' }
+    }
+    $Summary.ErrorCategory = $failure[0]
+    $Summary.ErrorMessage = $failure[1]
+    if ($Summary.CliUnavailable) {
+      $Summary.ErrorCategory = 'AzureCliUnavailable'
+      $Summary.ErrorMessage = 'Azure CLI installation or version check failed.'
+    }
+    foreach ($record in $Summary.Certificates) {
+      if ($record.Status -eq 'Pending') {
+        $record.Status = switch ($Summary.Rollback) {
+          'Completed' { 'RolledBack' }
+          'Incomplete' { 'RollbackIncomplete' }
+          default { 'Failed' }
+        }
+      }
+    }
+    $Summary.Skipped = @($Summary.Certificates | Where-Object { $_.Status -eq 'Skipped' }).Count
     $Summary.Failed = $Summary.Discovered - $Summary.Skipped - $Summary.Unchanged - $Summary.Updated
   }
 
@@ -1693,11 +1778,33 @@ function Write-RenewalSummary {
   }
   if ($EventLog) {
     try {
-      if ($Summary.ExitCode) { Write-RenewalEvent -Message $json -Id 1002 -Type Error }
+      # Keep the run outcome available even on hosts with more data than one Windows event can hold.
+      if ($json.Length -gt 30000) {
+        $compact = $Summary.Clone()
+        $compact.CertificatesOmitted = $Summary.Certificates.Count
+        $compact.Certificates = @()
+        $json = $compact | ConvertTo-Json -Depth 4 -Compress
+        Write-Warning 'Renewal summary exceeds the Windows event limit; certificate details omitted from the summary event.'
+      }
+      if ($Summary.Rollback -eq 'Incomplete') { Write-RenewalEvent -Message $json -Id 1005 -Type Error }
+      elseif ($Summary.ExitCode) { Write-RenewalEvent -Message $json -Id 1002 -Type Error }
       elseif ($Summary.Warnings -or $Summary.Skipped -or $Summary.Outcome -eq 'Pending activation') {
         Write-RenewalEvent -Message $json -Id 1001 -Type Warning
       } else { Write-RenewalEvent -Message $json -Id 1000 -Type Information }
     } catch { Write-Warning "Could not write renewal event: $($_.Exception.Message)" }
+    if (!$Summary.DryRun) {
+      foreach ($record in $Summary.Certificates) {
+        if ($null -eq $record.DaysRemaining -or $record.DaysRemaining -gt $ExpiryWarningDays) { continue }
+        $alert = @{
+          RunId = $Summary.RunId; Version = $Summary.Version; Computer = $Summary.Computer
+          KeyVaultName = $Summary.KeyVaultName; Certificate = $record
+        } | ConvertTo-Json -Depth 4 -Compress
+        try {
+          if ($record.DaysRemaining -le 7) { Write-RenewalEvent -Message $alert -Id 1004 -Type Error }
+          else { Write-RenewalEvent -Message $alert -Id 1003 -Type Warning }
+        } catch { Write-Warning "Could not write certificate expiry event: $($_.Exception.Message)" }
+      }
+    }
   }
 }
 
@@ -1717,6 +1824,10 @@ function Invoke-RenewalRun {
     Computer = $env:COMPUTERNAME
     StartedUtc = [datetime]::UtcNow.ToString('o')
     DryRun = [bool]$Options.DryRun
+    KeyVaultName = $Options.KeyVaultName
+    Certificates = @()
+    ErrorCategory = $null
+    ErrorMessage = $null
     Stage = 'Prerequisites'
     StageMilliseconds = @{}
     ExitCode = 2
@@ -1736,6 +1847,20 @@ function Invoke-RenewalRun {
     } catch [Threading.AbandonedMutexException] {
       $lockAcquired = $true
       Warn 'Previous renewal ended unexpectedly; check the previous run and backups.'
+    }
+    if ($EventLog) {
+      try {
+        $logName = Get-RenewalEventLog
+        if (!$logName -and $lockAcquired) {
+          Register-RenewalEventSource
+          $logName = Get-RenewalEventLog
+        }
+        if (!$logName) { throw 'The KeyVaultCertRenewal event source is unavailable.' }
+        if ($logName -ne 'Application') { throw "KeyVaultCertRenewal is registered in '$logName', not Application." }
+      } catch {
+        $EventLog = $false
+        Warn "Event logging disabled for this run: $($_.Exception.Message)"
+      }
     }
     if (!$lockAcquired) { throw 'Another renewal is already in progress.' }
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -1757,7 +1882,7 @@ function Invoke-RenewalRun {
 }
 
 $LogDir = 'C:\ProgramData\KeyVaultCertRenewal'
-$script:renewalVersion = '2.0.0'
+$script:renewalVersion = '2.1.0'
 $LogFile = Join-Path $LogDir 'keyvault-cert-renewal.log'
 $BackupRoot = Join-Path $LogDir 'backups'
 $ExpiryWarningDays = 14
@@ -1768,6 +1893,13 @@ $script:tlsTimeout = $TlsVerificationTimeoutSeconds
 $script:runLimitSeconds = $ExecutionTimeoutMinutes * 60
 $SslFlagSni = 1
 $SslFlagCcs = 2
+
+if ($MaintainAzureCli) {
+  if ($DryRun) { throw 'Maintenance cannot run with -DryRun.' }
+  . "$PSScriptRoot\AzureCliMaintenance.ps1"
+  Invoke-AzureCliMaintenance -CertificateName $ProbeCertificateName
+  return
+}
 
 try {
   $options = @{

@@ -8,6 +8,9 @@ This folder contains the Bicep entrypoint used to deploy the full Acmebot platfo
 - Deploys Microsoft Entra resources through the Microsoft Graph Bicep extension
 - Deploys the Acmebot package into the Function App using OneDeploy
 - Supports three network topologies via `networkTopology`: `standalone`, `hubSpoke` and `existing`
+- Optionally creates [renewal monitoring](../monitoring/README.md) in the workload resource group. Set `enableRenewalMonitoring = true` to create the separate `kvrenewal` workspace, shared Windows/Linux DCR and workbook. Supply `renewalActionGroupResourceId` or `renewalAlertEmails` for alerts, and `renewalExpectedComputers` for missing-run checks. VM onboarding is manual. Monitoring defaults to `false`; Acmebot diagnostics and Application Insights keep their original workspace.
+
+For Sev0 (P1) alerts, optionally set `renewalCriticalActionGroupResourceId` or `renewalCriticalAlertEmails`. The existing group ID wins over emails; without either, Sev0 uses the standard group. A critical destination alone enables only Sev0 rules. The effective ID is returned as `renewalCriticalAlertDestinationId`. Deploying monitoring does not enable machine-wide CLI updates on VMs.
 
 ## Files
 
@@ -34,4 +37,4 @@ The template normalizes the tag and builds the correct package URL automatically
 
 ### Last updated
 
-2026-08-04
+2026-12-23

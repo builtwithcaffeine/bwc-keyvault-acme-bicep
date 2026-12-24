@@ -1,0 +1,16 @@
+[Unit]
+Description=Validate and update the machine-wide Microsoft Azure CLI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/Invoke-AzureCliMaintenance.sh
+EnvironmentFile=/etc/keyvault-cert-maintenance.conf
+RuntimeDirectory=keyvault-cert-maintenance
+RuntimeDirectoryMode=0700
+Environment=AZURE_CONFIG_DIR=/run/keyvault-cert-maintenance/azure
+UMask=0077
+PrivateTmp=true
+TimeoutStartSec=50min
+TimeoutStopSec=10min

@@ -14,18 +14,29 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: validate-windows-renewal-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   pester:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Run offline renewal checks
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run offline renewal and CLI maintenance checks
         working-directory: scripts/windows
         shell: pwsh
         run: |
           Install-PSResource Pester -Version 5.7.1 -Scope CurrentUser -TrustRepository
-          Import-Module Pester -RequiredVersion 5.7.1
+          Import-Module Pester -RequiredVersion 5.7.1 -ErrorAction Stop
+          $env:Path = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0;$PSHOME"
+          if (Get-Command az -CommandType Application -ErrorAction SilentlyContinue) {
+            throw 'Azure CLI is still on the offline test PATH.'
+          }
           $config = New-PesterConfiguration
           $config.Run.Path = '.\tests'
           $config.Run.PassThru = $true
@@ -33,7 +44,9 @@ jobs:
           $config.CodeCoverage.Path = '.\Invoke-KeyVaultCertRenewal.ps1'
           $config.CodeCoverage.CoveragePercentTarget = 90
           $result = Invoke-Pester -Configuration $config
-          if ($result.Result -ne 'Passed' -or !$result.TotalCount) { throw 'Renewal checks failed or no tests ran' }
+          if ($result.Result -ne 'Passed' -or !$result.TotalCount -or $result.PassedCount -ne $result.TotalCount) {
+            throw 'Offline tests failed, were skipped or did not run'
+          }
           if ($result.CodeCoverage.CoveragePercent -lt $config.CodeCoverage.CoveragePercentTarget.Value) {
             throw 'Renewal command coverage is below 90%'
           }

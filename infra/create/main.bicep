@@ -66,6 +66,33 @@ var storageAccountName = 'st${customerName}kvacme${environmentType}${locationSho
 @description('Log Analytics Workspace name using the CAF naming convention')
 var logAnalyticsWorkspaceName = 'log-${customerName}-kvacme-${environmentType}-${locationShortCode}'
 
+@description('Deploy dedicated certificate renewal monitoring, independent of the Acmebot workspace.')
+param enableRenewalMonitoring bool = false
+
+@description('Deploy the shared renewal workbook when renewal monitoring is enabled.')
+param enableRenewalWorkbook bool = true
+
+@description('An existing Action Group ID for renewal alerts. Takes precedence over renewalAlertEmails.')
+param renewalActionGroupResourceId string = ''
+
+@description('Email recipients for a new renewal Action Group. Without recipients or an existing group, no alert rules are created.')
+param renewalAlertEmails string[] = []
+
+@description('Optional Sev0 Action Group. Defaults to the standard renewal notification destination.')
+param renewalCriticalActionGroupResourceId string = ''
+
+@description('Create a separate Sev0 email group unless an existing critical group is specified.')
+param renewalCriticalAlertEmails string[] = []
+
+@description('Exact Log Analytics Computer values expected to report within 8 hours. Empty disables the missing-run rule.')
+param renewalExpectedComputers string[] = []
+
+@description('Certificate renewal Log Analytics workspace name using the CAF naming convention')
+var logAnalyticsRenewalWorkspaceName = 'log-${customerName}-kvrenewal-${environmentType}-${locationShortCode}'
+
+@description('Certificate renewal data collection rule name using the CAF naming convention')
+var renewalDataCollectionRuleName = 'dcr-${customerName}-kvrenewal-${environmentType}-${locationShortCode}'
+
 @description('Application Insights name using the CAF naming convention')
 var applicationInsightsName = 'appi-${customerName}-kvacme-${environmentType}-${locationShortCode}'
 
@@ -902,6 +929,26 @@ module createLogAnalyticsWorkspace 'br/public:avm/res/operational-insights/works
   ]
 }
 
+module renewalMonitoring '../monitoring/main.bicep' = if (enableRenewalMonitoring) {
+  name: 'create-renewal-monitoring-${locationShortCode}'
+  scope: resourceGroup(resourceGroupName)
+  params: {
+    location: location
+    workspaceName: logAnalyticsRenewalWorkspaceName
+    dataCollectionRuleName: renewalDataCollectionRuleName
+    enableWorkbook: enableRenewalWorkbook
+    existingActionGroupResourceId: renewalActionGroupResourceId
+    alertEmails: renewalAlertEmails
+    criticalActionGroupResourceId: renewalCriticalActionGroupResourceId
+    criticalAlertEmails: renewalCriticalAlertEmails
+    expectedComputers: renewalExpectedComputers
+    tags: union(resourceTags, { workload: 'kvrenewal' }, tags)
+  }
+  dependsOn: [
+    createResourceGroup
+  ]
+}
+
 // Create Application Insights (workspace-based)
 module createApplicationInsights 'br/public:avm/res/insights/component:0.8.0' = {
   name: 'create-application-insights-${locationShortCode}'
@@ -1158,3 +1205,18 @@ output gitHubActionsFederationEnabled bool = enableGitHubActionsFederation
 output gitHubActionsFederationClientId string = createUserManagedIdentity[0].outputs.clientId
 output gitHubActionsFederationTenantId string = tenantId
 output gitHubActionsFederationSubject string = enableGitHubActionsFederation ? gitHubFederationSubject : ''
+
+@description('Renewal workspace ID, or an empty string when monitoring is disabled.')
+output renewalWorkspaceResourceId string = renewalMonitoring.?outputs.workspaceResourceId ?? ''
+
+@description('Cross-platform renewal DCR ID for VM associations, or an empty string when disabled.')
+output renewalDataCollectionRuleResourceId string = renewalMonitoring.?outputs.dataCollectionRuleResourceId ?? ''
+
+@description('Renewal notification destination, or empty when alerts are not configured.')
+output renewalAlertDestinationId string = renewalMonitoring.?outputs.actionGroupResourceId ?? ''
+
+@description('Effective Sev0 destination, including fallback to the standard group.')
+output renewalCriticalAlertDestinationId string = renewalMonitoring.?outputs.criticalDestinationId ?? ''
+
+@description('Shared renewal workbook resource ID, or empty when disabled.')
+output renewalWorkbookResourceId string = renewalMonitoring.?outputs.workbookResourceId ?? ''

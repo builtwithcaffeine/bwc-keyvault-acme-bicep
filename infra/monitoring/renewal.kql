@@ -1,0 +1,20 @@
+// The empty schema keeps the query usable before either agent table exists.
+let Renewal = union isfuzzy=true
+    (datatable(TimeGenerated:datetime, Computer:string, EventLog:string, Source:string, EventID:int, RenderedDescription:string, Message:string, EventData:string, ProcessName:string, Facility:string, SyslogMessage:string)[]),
+    Event, Syslog
+| where (EventLog == "Application" and Source == "KeyVaultCertRenewal" and (EventID between (1000 .. 1005) or EventID between (1100 .. 1109) or EventID between (1200 .. 1205)))
+    or (Facility =~ "local6" and ProcessName == "KeyVaultCertRenewal")
+| extend OS = iff(isnotnull(EventID), "Windows", "Linux"),
+         Payload = parse_json(coalesce(
+             extract(@"(\{.*\})", 1, coalesce(RenderedDescription, SyslogMessage)),
+             extract(@"(\{.*\})", 1, Message),
+             extract(@"(\{.*\})", 1, EventData)))
+| extend Code = coalesce(EventID, toint(Payload.EventId)), RunId = tostring(Payload.RunId), Computer = tolower(Computer)
+| where isnotempty(RunId) and isnotempty(Computer) and coalesce(tobool(Payload.DryRun), false) == false
+| project TimeGenerated, Computer, OS, RunId, Code, Payload;
+let Runs = Renewal
+| where Code in (1000, 1001, 1002, 1005)
+| summarize arg_max(TimeGenerated, *) by Computer, RunId
+| extend Stage = tostring(Payload.Stage), Outcome = tostring(Payload.Outcome), ExitCode = toint(Payload.ExitCode),
+         Category = tostring(Payload.ErrorCategory), Warnings = toint(Payload.Warnings), Skipped = toint(Payload.Skipped),
+         Rollback = tostring(Payload.Rollback);

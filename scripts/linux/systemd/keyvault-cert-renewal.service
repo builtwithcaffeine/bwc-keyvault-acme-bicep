@@ -6,7 +6,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/Invoke-KeyVaultCertRenewal.sh
+ExecStart=/usr/local/sbin/Invoke-KeyVaultCertRenewal.sh --syslog --verify-tls
 
 # Set when the VM has more than one managed identity attached
 # Environment=AZURE_CLIENT_ID=00000000-0000-0000-0000-000000000000
@@ -33,8 +33,9 @@ LockPersonality=true
 UMask=0077
 
 # Long enough for a slow vault plus a package install, short enough that a hung
-# run is killed rather than overlapping the next day's timer
+# run is stopped before the next timer
 TimeoutStartSec=600
+TimeoutStopSec=120
 
 [Install]
 WantedBy=multi-user.target

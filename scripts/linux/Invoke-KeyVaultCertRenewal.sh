@@ -4,12 +4,12 @@
 #
 # Usage:
 #   sudo ./Invoke-KeyVaultCertRenewal.sh [--key-vault-name NAME] [--client-id GUID] [--cert-dir PATH]
-#                                        [--no-tls-append] [--dry-run]
+#                                        [--no-tls-append] [--dry-run] [--syslog] [--verify-tls]
 #
 set -euo pipefail
 
 # Parsing of openssl (notAfter=, sha256 Fingerprint=) and date output must not vary by locale
-export LC_ALL=C
+export LC_ALL=C AZURE_AUTO_UPGRADE_ENABLE=false
 # Lock file, temp cert/key material and az scratch files are owner-only by default
 umask 077
 
@@ -23,6 +23,16 @@ LOG_FILE="/var/log/keyvault-acme-update.log"
 LOCK_FILE="/run/keyvault-acme-update.lock"
 LOGROTATE_FILE="/etc/logrotate.d/keyvault-acme-update"
 DRY_RUN=0
+SYSLOG=0
+VERIFY_TLS=0
+TLS_ENDPOINT="${TLS_ENDPOINT:-127.0.0.1:443}"
+# Use elapsed time, not the wall clock, which can jump during time synchronisation.
+uptime_ms() {
+  local seconds fraction
+  IFS='. ' read -r seconds fraction _ < /proc/uptime
+  echo $((seconds * 1000 + 10#$fraction * 10))
+}
+START_MS=$(uptime_ms)
 
 need_value() { [[ -n "${2:-}" ]] || { echo "$1 requires a value" >&2; exit 2; }; }
 
@@ -33,6 +43,8 @@ while [[ $# -gt 0 ]]; do
     --cert-dir)       need_value "$1" "${2:-}"; CERT_DIR="$2"; shift 2 ;;
     --no-tls-append)  APPEND_TLS=0; shift ;;
     --dry-run)        DRY_RUN=1; shift ;;
+    --syslog)         SYSLOG=1; shift ;;
+    --verify-tls)     VERIFY_TLS=1; shift ;;
     -h|--help)        sed -n '2,8p' "$0"; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -41,6 +53,80 @@ done
 [[ $EUID -eq 0 ]] || { echo "This script must be run as root." >&2; exit 1; }
 
 # ---- Logging helpers --------------------------------------------------------
+
+STAGE="Prerequisites"
+WARNINGS=0
+TMP_DIR=""
+MATCHED_HOSTS=()
+STALE_HOSTS=()
+UPDATED=0
+TLS_VERIFIED=0
+ROLLBACK="Not required"
+TRANSACTION=0
+RELOAD_ATTEMPTED=0
+SSL_MODULE_ENABLED=0
+ERROR_CATEGORY=""
+PENDING=0
+cli_version=""
+
+if (( SYSLOG )); then
+  if ! command -v logger >/dev/null || ! read -r RUN_ID < /proc/sys/kernel/random/uuid; then
+    echo "Cannot initialise renewal Syslog reporting; check logger and the kernel UUID source." >&2
+    SYSLOG=0
+  fi
+fi
+
+# Only fixed stage names, validated hostnames and numeric fields go to Syslog, never CLI diagnostics.
+renewal_event() {
+  local priority="$1" id="$2" fields="$3" preview=false
+  if (( DRY_RUN )); then preview=true; fi
+  logger --socket-errors=on -p "local6.$priority" -t KeyVaultCertRenewal -- \
+    "{\"EventId\":$id,\"RunId\":\"$RUN_ID\",\"DryRun\":$preview,$fields}" \
+    || echo "Could not write renewal event $id to Syslog." >&2
+}
+
+finish() {
+  local rc="$1" priority=info id=1000 outcome=Completed fields duration
+  trap - EXIT
+  trap '' INT TERM
+  if (( TRANSACTION )); then
+    if (( rc == 0 )); then rc=1; fi
+    if rollback; then
+      ROLLBACK=Completed
+      remove_key_backups
+    else
+      ROLLBACK=Incomplete
+      ERROR_CATEGORY=RollbackIncomplete
+      echo "Rollback incomplete. Inspect $BACKUP_DIR and $LOG_FILE before retrying." >&2
+    fi
+  fi
+  if [[ -n "$TMP_DIR" ]] && ! rm -rf -- "$TMP_DIR"; then
+    echo "Could not remove temporary renewal files." >&2
+    if (( rc == 0 )); then rc=1; fi
+  fi
+  if (( SYSLOG )); then
+    if (( rc != 0 )); then
+      priority=err; id=1002; outcome=Failed
+      if [[ "$ROLLBACK" == Incomplete ]]; then id=1005; fi
+      ERROR_CATEGORY="${ERROR_CATEGORY:-RenewalFailed}"
+    elif (( WARNINGS )); then
+      priority=warning; id=1001
+    fi
+    if (( rc == 0 )); then ERROR_CATEGORY=""; fi
+    if (( rc == 0 && PENDING > 0 )); then outcome="Pending activation"; fi
+    if (( DRY_RUN && rc == 0 )); then outcome="Dry run"; fi
+    duration=$(( $(uptime_ms) - START_MS ))
+    printf -v fields '"Outcome":"%s","Stage":"%s","ExitCode":%d,"Warnings":%d,"Matched":%d,"NeedsUpdate":%d,"DurationMs":%d,"Updated":%d,"TlsVerified":%d,"Rollback":"%s","ErrorCategory":"%s","Pending":%d' \
+      "$outcome" "$STAGE" "$rc" "$WARNINGS" "${#MATCHED_HOSTS[@]}" "${#STALE_HOSTS[@]}" \
+      "$duration" "$UPDATED" "$TLS_VERIFIED" "$ROLLBACK" "$ERROR_CATEGORY" "$PENDING"
+    if [[ "$cli_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      fields+=",\"AzureCliVersion\":\"$cli_version\""
+    fi
+    renewal_event "$priority" "$id" "$fields"
+  fi
+  exit "$rc"
+}
+trap 'finish "$?"' EXIT
 
 # Created only when absent - installing /dev/null over an existing log would truncate it
 if [[ ! -f "$LOG_FILE" ]]; then
@@ -67,32 +153,41 @@ emit() {
   if [[ -n "$to_stderr" ]]; then printf '%s\n' "$line" >&2; else printf '%s\n' "$line"; fi
 }
 
-step()    { echo; emit '==>' "$C_CYAN" "$*"; }
+step()    { STAGE="$*"; echo; emit '==>' "$C_CYAN" "$*"; }
 info()    { emit ''  ''          "$*"; }
 detail()  { emit ''  ''          "  $*"; }
 success() { emit 'OK' "$C_GREEN"  "$*"; }
-warn()    { emit '!!' "$C_YELLOW" "$*" err; }
+warn()    { (( ++WARNINGS )); emit '!!' "$C_YELLOW" "$*" err; }
 fail()    { emit 'XX' "$C_RED"    "$*" err; exit 1; }
 
 # Prevent overlapping runs (e.g. a slow run still executing when the timer fires again)
 exec 9>"$LOCK_FILE"
 flock -n 9 || { warn "another run is already in progress, exiting"; exit 1; }
+if (( SYSLOG )); then info "Run ID: $RUN_ID"; fi
+[[ "$CERT_DIR" =~ ^/[a-zA-Z0-9_./-]+$ ]] || fail "Certificate directory must be an absolute path without spaces or special characters"
+command -v timeout >/dev/null || fail "GNU timeout is required"
 
 TMP_DIR="$(mktemp -d)"
 chmod 0700 "$TMP_DIR"
-cleanup() { rm -rf "$TMP_DIR"; }
-trap cleanup EXIT
 # Key material must not survive a systemd stop or Ctrl-C
 trap 'fail "interrupted"' INT TERM
 
 # Runs an az query into a file, exposing the CLI's own error text in AZ_ERROR -
 # without this a permissions failure is indistinguishable from an empty result
 AZ_ERROR=""
+run_az() {
+  timeout -k 5s 60s az "$@"
+}
+
 az_tsv() {
   local out="$1"; shift
-  local err="$TMP_DIR/az-err.txt"
+  local err="$TMP_DIR/az-err.txt" rc
   AZ_ERROR=""
-  if az "$@" -o tsv > "$out" 2>"$err"; then return 0; fi
+  if run_az "$@" -o tsv > "$out" 2>"$err"; then return 0; else rc=$?; fi
+  if (( rc == 124 || rc == 137 )); then
+    AZ_ERROR="Azure CLI timed out after 60 seconds"
+    return 1
+  fi
   cat "$err" >> "$LOG_FILE"
   AZ_ERROR="$(tr '\n' ' ' < "$err" | tr -s ' ' | cut -c1-300)"
   return 1
@@ -123,6 +218,7 @@ fi
 # ---- Checking Azure CLI -----------------------------------------------------
 
 step "Checking Azure CLI"
+ERROR_CATEGORY=AzureCliUnavailable
 if ! command -v az >/dev/null 2>&1; then
   warn "Azure CLI not found, installing..."
   if command -v apt-get >/dev/null 2>&1; then
@@ -157,26 +253,29 @@ if ! command -v az >/dev/null 2>&1; then
   fi
 fi
 command -v az >/dev/null 2>&1 || fail "Azure CLI installation could not be verified."
+cli_version=$(run_az version --query '"azure-cli"' -o tsv 2>>"$LOG_FILE") || fail "Azure CLI version check failed, see $LOG_FILE"
+[[ -n "$cli_version" ]] || fail "Azure CLI version response is empty"
+ERROR_CATEGORY=""
 command -v openssl >/dev/null 2>&1 || fail "openssl is required but not installed."
-success "Azure CLI Installed: $(az version --query '"azure-cli"' -o tsv 2>/dev/null || echo unknown)"
+success "Azure CLI Installed: $cli_version"
 
 # ---- Authenticating to Azure ------------------------------------------------
 
 step "Authenticating to Azure"
+ERROR_CATEGORY=AuthenticationFailed
 if [[ -n "$AZURE_CLIENT_ID" ]]; then
   # Always re-login: a cached session may belong to a different identity on this VM
   # --client-id replaced --username in newer Azure CLI releases, so try both
-  az login --identity --client-id "$AZURE_CLIENT_ID" >/dev/null 2>>"$LOG_FILE" \
-    || az login --identity --username "$AZURE_CLIENT_ID" >/dev/null 2>>"$LOG_FILE" \
+  run_az login --identity --client-id "$AZURE_CLIENT_ID" >/dev/null 2>>"$LOG_FILE" \
+    || run_az login --identity --username "$AZURE_CLIENT_ID" >/dev/null 2>>"$LOG_FILE" \
     || fail "az login --identity for $AZURE_CLIENT_ID failed, see $LOG_FILE"
   info "Using user-assigned identity: $AZURE_CLIENT_ID"
-elif ! az account show >/dev/null 2>&1; then
-  az login --identity >/dev/null 2>>"$LOG_FILE" \
+else
+  run_az login --identity >/dev/null 2>>"$LOG_FILE" \
     || fail "az login --identity failed, see $LOG_FILE"
   info "Using system-assigned identity"
-else
-  info "Using existing Azure CLI session"
 fi
+ERROR_CATEGORY=""
 success "Authenticated to Azure"
 
 # ---- Detecting web server ---------------------------------------------------
@@ -316,6 +415,7 @@ for name in "${SERVER_NAMES[@]}"; do info "- $name"; done
 # ---- Locating Key Vault -----------------------------------------------------
 
 step "Locating Key Vault"
+ERROR_CATEGORY=KeyVaultAccessFailed
 if [[ -n "$KEY_VAULT_NAME" ]]; then
   info "Using manual override"
 else
@@ -326,13 +426,13 @@ else
   (( ${#VAULTS[@]} == 1 )) || fail "Expected exactly one accessible Key Vault, found ${#VAULTS[@]}: ${VAULTS[*]}"
   KEY_VAULT_NAME="${VAULTS[0]}"
 fi
+[[ "$KEY_VAULT_NAME" =~ ^[A-Za-z][A-Za-z0-9-]{1,22}[A-Za-z0-9]$ ]] || fail "Invalid Key Vault name"
 success "Using Key Vault: $KEY_VAULT_NAME"
 
 # ---- Matching certificates --------------------------------------------------
 
 step "Matching certificates"
-declare -A CERT_BY_HOST CERT_FINGERPRINT CERT_EXPIRY CERT_DAYS
-MATCHED_HOSTS=()
+declare -A CERT_BY_HOST CERT_FINGERPRINT CERT_EXPIRY CERT_DAYS CERT_VERSION
 
 for host in "${SERVER_NAMES[@]}"; do
   # Rejects anything that is not a plain hostname, so it can never escape $CERT_DIR
@@ -345,7 +445,8 @@ for host in "${SERVER_NAMES[@]}"; do
   cert="${host//./-}"
 
   # Reads only the public certificate (cer) - no secret access, no local changes
-  if ! az_tsv "$TMP_DIR/$cert.b64cer" keyvault certificate show --vault-name "$KEY_VAULT_NAME" --name "$cert" --query 'cer'; then
+  ERROR_CATEGORY=KeyVaultAccessFailed
+  if ! az_tsv "$TMP_DIR/metadata.tsv" keyvault certificate show --vault-name "$KEY_VAULT_NAME" --name "$cert" --query '[[cer,sid]]'; then
     case "$AZ_ERROR" in
       *CERTIFICATE_VERIFY_FAILED*|*SSLError*|*"certificate verify failed"*)
         # ARM reached the vault but the data plane did not, so this is name resolution
@@ -354,28 +455,46 @@ for host in "${SERVER_NAMES[@]}"; do
         fail "TLS validation failed reaching $KEY_VAULT_NAME.vault.azure.net - check private endpoint DNS or an intercepting proxy: $AZ_ERROR" ;;
       *Forbidden*|*AccessDenied*|*"not authorized"*|*"does not have"*)
         fail "Access denied reading '$cert' - grant the identity get on certificates and secrets: $AZ_ERROR" ;;
-      *NotFound*|*"not found"*|*CertificateNotFound*)
-        warn "$host: no certificate named '$cert' in $KEY_VAULT_NAME"; continue ;;
       *)
-        warn "$host: could not read '$cert': $AZ_ERROR"; continue ;;
+        if [[ "$AZ_ERROR" =~ (^|[^[:alnum:]_])CertificateNotFound([^[:alnum:]_]|$) ]]; then
+          warn "$host: no certificate named '$cert' in $KEY_VAULT_NAME"
+          continue
+        fi
+        fail "$host: could not read '$cert': $AZ_ERROR" ;;
     esac
   fi
 
-  if [[ ! -s "$TMP_DIR/$cert.b64cer" ]]; then
-    warn "$host: certificate '$cert' returned no public certificate (cer) data"
-    continue
-  fi
-
-  base64 -d < "$TMP_DIR/$cert.b64cer" > "$TMP_DIR/$cert.der" || fail "Could not decode certificate data for $cert"
+  ERROR_CATEGORY=CertificateValidationFailed
+  IFS=$'\t' read -r cer sid < "$TMP_DIR/metadata.tsv" || fail "Missing certificate metadata for $cert"
+  sid_pattern="^https://${KEY_VAULT_NAME,,}\\.[a-z0-9.-]+/secrets/${cert,,}/([a-f0-9]{32})$"
+  [[ "${sid,,}" =~ $sid_pattern ]] || fail "Invalid versioned secret ID for $cert"
+  CERT_VERSION["$cert"]="${BASH_REMATCH[1]}"
+  base64 -d <<< "$cer" > "$TMP_DIR/$cert.der" || fail "Could not decode certificate data for $cert"
   openssl x509 -inform DER -in "$TMP_DIR/$cert.der" -out "$TMP_DIR/$cert.vault.pem" \
     || fail "Could not parse certificate data for $cert"
 
   CERT_FINGERPRINT["$cert"]="$(openssl x509 -in "$TMP_DIR/$cert.vault.pem" -noout -fingerprint -sha256 | cut -d= -f2-)"
   raw_expiry="$(openssl x509 -in "$TMP_DIR/$cert.vault.pem" -noout -enddate | cut -d= -f2)"
   CERT_EXPIRY["$cert"]="$(date -d "$raw_expiry" '+%Y-%m-%d')"
-  CERT_DAYS["$cert"]=$(( ($(date -d "$raw_expiry" +%s) - $(date +%s)) / 86400 ))
-  (( ${CERT_DAYS[$cert]} >= 0 )) || warn "Certificate '$cert' has already expired"
+  expires_at="$(date -d "$raw_expiry" +%s)"
+  remaining=$(( expires_at - $(date +%s) ))
+  days=$(( remaining / 86400 + (remaining % 86400 > 0) ))
+  CERT_DAYS["$cert"]=$days
+  if (( SYSLOG && !DRY_RUN && days <= 14 )); then
+    printf -v expiry_fields '"Certificate":{"Hostname":"%s","ExpiresUtc":"%s","DaysRemaining":%d}' \
+      "$host" "$(date -u -d "@$expires_at" '+%Y-%m-%dT%H:%M:%SZ')" "$days"
+    if (( days <= 7 )); then
+      renewal_event err 1004 "$expiry_fields"
+    else
+      renewal_event warning 1003 "$expiry_fields"
+    fi
+  fi
 
+  (( remaining > 0 )) || fail "Certificate '$cert' has already expired"
+  openssl x509 -in "$TMP_DIR/$cert.vault.pem" -noout -ext subjectAltName | grep -q 'DNS:' \
+    || fail "No DNS SAN for $cert"
+  openssl x509 -in "$TMP_DIR/$cert.vault.pem" -noout -checkhost "$host" | grep -q 'does match certificate' \
+    || fail "Certificate '$cert' does not cover $host"
   CERT_BY_HOST["$host"]="$cert"
   MATCHED_HOSTS+=("$host")
   info "$host"
@@ -388,7 +507,14 @@ success "Matched ${#MATCHED_HOSTS[@]} of ${#SERVER_NAMES[@]} host(s)"
 # ---- Checking certificate status --------------------------------------------
 
 step "Checking certificate status"
-STALE_HOSTS=()
+ERROR_CATEGORY=CertificateValidationFailed
+
+key_matches() {
+  local public private
+  public=$(openssl x509 -in "$1" -noout -pubkey) || return 1
+  private=$(openssl pkey -in "$2" -passin pass: -pubout) || return 1
+  [[ -n "$private" && "$public" == "$private" ]]
+}
 
 for host in "${MATCHED_HOSTS[@]}"; do
   cert="${CERT_BY_HOST[$host]}"
@@ -397,7 +523,8 @@ for host in "${MATCHED_HOSTS[@]}"; do
     local_fingerprint="$(openssl x509 -in "$CERT_DIR/$host/fullchain.pem" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2- || true)"
   fi
 
-  if [[ "${CERT_FINGERPRINT[$cert]}" == "$local_fingerprint" ]]; then
+  if [[ "${CERT_FINGERPRINT[$cert]}" == "$local_fingerprint" ]] &&
+     key_matches "$CERT_DIR/$host/fullchain.pem" "$CERT_DIR/$host/privkey.pem" 2>/dev/null; then
     info "$host: up to date"
     # An up-to-date copy of a near-expiry certificate means the ACME issuance
     # side has not renewed it yet, which this script cannot fix
@@ -418,7 +545,7 @@ success "${#STALE_HOSTS[@]} of ${#MATCHED_HOSTS[@]} host(s) need a new certifica
 if (( DRY_RUN )); then
   for host in "${STALE_HOSTS[@]:-}"; do
     if [[ -n "$host" ]]; then
-      warn "Dry run: ${CERT_BY_HOST[$host]} would be installed to $CERT_DIR/$host"
+      info "Dry run: ${CERT_BY_HOST[$host]} would be installed to $CERT_DIR/$host"
     fi
   done
 fi
@@ -437,8 +564,10 @@ for cert in "${STALE_CERTS[@]:-}"; do
   # Certificates are stored as PFX-encoded secrets alongside the certificate object
   pfx_b64="$TMP_DIR/$cert.b64"
   pfx_file="$TMP_DIR/$cert.pfx"
-  az_tsv "$pfx_b64" keyvault secret show --vault-name "$KEY_VAULT_NAME" --name "$cert" --query 'value' \
+  ERROR_CATEGORY=KeyVaultAccessFailed
+  az_tsv "$pfx_b64" keyvault secret show --vault-name "$KEY_VAULT_NAME" --name "$cert" --version "${CERT_VERSION[$cert]}" --query 'value' \
     || fail "Failed to read secret '$cert' from Key Vault '$KEY_VAULT_NAME': $AZ_ERROR"
+  ERROR_CATEGORY=CertificateValidationFailed
   [[ -s "$pfx_b64" ]] || fail "Secret '$cert' is empty"
   base64 -d < "$pfx_b64" > "$pfx_file" || fail "Could not decode PFX data for $cert"
   shred -u "$pfx_b64" 2>/dev/null || rm -f "$pfx_b64"
@@ -455,13 +584,12 @@ for cert in "${STALE_CERTS[@]:-}"; do
   [[ "$new_fingerprint" == "${CERT_FINGERPRINT[$cert]}" ]] \
     || fail "Downloaded $cert fingerprint ($new_fingerprint) does not match Key Vault (${CERT_FINGERPRINT[$cert]})"
 
-  # The key must belong to the certificate, or the reload will fail once the config is live.
-  # Comparing public keys rather than RSA moduli also covers EC certificates.
-  cert_pubkey="$(openssl x509 -in "$TMP_DIR/$cert.fullchain.pem" -noout -pubkey 2>/dev/null | openssl md5)"
-  key_pubkey="$(openssl pkey -in "$TMP_DIR/$cert.privkey.pem" -pubout 2>/dev/null | openssl md5)"
-  if [[ -z "$key_pubkey" || "$cert_pubkey" != "$key_pubkey" ]]; then
-    fail "Private key does not match the certificate for $cert"
-  fi
+  [[ $(grep -c '^-----BEGIN .*PRIVATE KEY-----' "$TMP_DIR/$cert.privkey.pem") == 1 ]] \
+    || fail "Expected exactly one private key for $cert"
+  key_matches "$TMP_DIR/$cert.fullchain.pem" "$TMP_DIR/$cert.privkey.pem" \
+    || fail "Private key does not match the certificate for $cert"
+  openssl verify -auth_level 2 -purpose sslserver -untrusted "$TMP_DIR/$cert.fullchain.pem" \
+    "$TMP_DIR/$cert.vault.pem" >>"$LOG_FILE" 2>&1 || fail "Certificate validation failed for $cert, see $LOG_FILE"
 
   info "Downloaded and verified: $cert"
 done
@@ -471,47 +599,10 @@ else
   success "All certificates downloaded and verified"
 fi
 
-# ---- Installing certificates ------------------------------------------------
-
-step "Installing certificates"
-# Backups live outside the config tree: nginx includes sites-enabled/* unsuffixed,
-# so a backup beside the original would be loaded as a second config
-BACKUP_DIR="/var/backups/keyvault-acme-update/$(date +%Y%m%d%H%M%S)"
-declare -A BACKUP_OF
-
-backup_file() {
-  local path="$1" dest
-  [[ -f "$path" ]] || return 0
-  [[ -d "$BACKUP_DIR" ]] || install -d -m 0700 -o root -g root "$BACKUP_DIR"
-  dest="$BACKUP_DIR/${path//\//_}"
-  cp -p "$path" "$dest"
-  BACKUP_OF["$path"]="$dest"
-}
-
-for host in "${STALE_HOSTS[@]:-}"; do
-  [[ -n "$host" ]] || continue
-  (( DRY_RUN )) && continue
-  cert="${CERT_BY_HOST[$host]}"
-  target_dir="$CERT_DIR/$host"
-  install -d -m 0750 -o root -g root "$target_dir"
-
-  backup_file "$target_dir/fullchain.pem"
-  backup_file "$target_dir/privkey.pem"
-
-  install -m 0644 -o root -g root "$TMP_DIR/$cert.fullchain.pem" "$target_dir/fullchain.pem"
-  install -m 0600 -o root -g root "$TMP_DIR/$cert.privkey.pem" "$target_dir/privkey.pem"
-  info "$host"
-  detail "$target_dir"
-done
-if (( DRY_RUN )); then
-  info "Dry run: skipped installing certificates for ${#STALE_HOSTS[@]} host(s)"
-else
-  success "Installed certificates for ${#STALE_HOSTS[@]} host(s)"
-fi
-
 # ---- Validating site configuration ------------------------------------------
 
 step "Validating site configuration"
+ERROR_CATEGORY=ConfigurationFailed
 # The rewrite is file-wide, so a file serving hosts that need different certificates
 # cannot be edited safely and is skipped rather than given one host's certificate
 declare -A FILE_HOST
@@ -537,7 +628,8 @@ done
 # Rewrites are staged in the temp dir first so nothing is touched until every file validates
 STAGE_DIR="$TMP_DIR/stage"
 mkdir -p "$STAGE_DIR"
-declare -A STAGED
+declare -A STAGED ORIGINAL
+declare -A TLS_HOSTS
 PENDING_FILES=()
 NO_TLS_FILES=()
 APPENDED_FILES=()
@@ -650,6 +742,8 @@ for conf in "${TARGET_FILES[@]}"; do
   fullchain="$CERT_DIR/$cert_host/fullchain.pem"
   privkey="$CERT_DIR/$cert_host/privkey.pem"
   staged="$STAGE_DIR/$((STAGE_INDEX++)).conf"
+  ORIGINAL["$conf"]="$staged.original"
+  cp -- "$conf" "${ORIGINAL[$conf]}"
 
   if ! grep -qiE '^[[:space:]]*(ssl_certificate|SSLCertificateFile)[[:space:]]' "$conf"; then
     if (( ! APPEND_TLS )); then
@@ -657,6 +751,7 @@ for conf in "${TARGET_FILES[@]}"; do
       continue
     fi
     append_tls_block "$conf" "$cert_host" "$fullchain" "$privkey" "$staged"
+    TLS_HOSTS["$cert_host"]=1
     STAGED["$conf"]="$staged"
     PENDING_FILES+=("$conf")
     APPENDED_FILES+=("$conf")
@@ -665,6 +760,7 @@ for conf in "${TARGET_FILES[@]}"; do
     continue
   fi
 
+  TLS_HOSTS["$cert_host"]=1
   if [[ "$WEB_SERVER" == "nginx" ]]; then
     sed -E \
       -e "s#^([[:space:]]*)ssl_certificate[[:space:]]+[^;]+;#\1ssl_certificate $fullchain;#" \
@@ -698,11 +794,51 @@ success "Validated ${#TARGET_FILES[@]} config file(s), ${#PENDING_FILES[@]} to u
 
 if (( DRY_RUN )); then
   step "Done"
-  success "Dry run complete, nothing was changed"
+  success "Dry run complete, no certificates or site configuration changed"
   exit 0
 fi
 
+WEB_SERVICE=nginx
+if [[ "$WEB_SERVER" == apache ]]; then
+  WEB_SERVICE=$(systemctl list-units --type=service --all --no-legend --plain 'apache2.service' 'httpd.service' | awk 'NR == 1 {print $1}')
+  WEB_SERVICE="${WEB_SERVICE:-apache2}"
+fi
+
+service_running() {
+  local state
+  if state=$(systemctl is-active "$WEB_SERVICE"); then return 0; fi
+  [[ "$state" == inactive ]] || fail "Cannot confirm $WEB_SERVICE state: ${state:-unknown}"
+  return 1
+}
+
+verify_tls() {
+  local host fingerprint attempt
+  (( VERIFY_TLS )) || return 0
+  step "Verifying live TLS"
+  ERROR_CATEGORY=TlsVerificationFailed
+  for host in "${!TLS_HOSTS[@]}"; do
+    if (( RELOAD_ATTEMPTED )) && [[ -z "${PUBLISHED[$CERT_DIR/$host/fullchain.pem]:-}" && -z "${CHANGED_TLS[$host]:-}" ]]; then
+      continue
+    fi
+    for attempt in 1 2 3; do
+      if timeout -k 1s 5s openssl s_client -connect "$TLS_ENDPOINT" -servername "$host" \
+        -verify_hostname "$host" -verify_return_error -auth_level 2 </dev/null >"$TMP_DIR/served.txt" 2>>"$LOG_FILE" &&
+        fingerprint=$(openssl x509 -in "$TMP_DIR/served.txt" -noout -fingerprint -sha256 | cut -d= -f2-) &&
+        [[ "$fingerprint" == "${CERT_FINGERPRINT[${CERT_BY_HOST[$host]}]}" ]]; then
+        (( ++TLS_VERIFIED ))
+        break
+      fi
+      (( attempt < 3 )) || fail "Live TLS verification failed for $host at $TLS_ENDPOINT"
+      sleep 1
+    done
+  done
+}
+
 if (( ${#STALE_HOSTS[@]} == 0 && ${#PENDING_FILES[@]} == 0 )); then
+  (( CONFIG_OK )) || fail "Existing configuration is invalid"
+  if (( VERIFY_TLS )); then
+    if service_running; then verify_tls; else warn "$WEB_SERVICE is inactive; live TLS not checked"; fi
+  fi
   step "Done"
   success "All certificates and site configuration are already up to date, nothing to do."
   exit 0
@@ -710,22 +846,92 @@ fi
 
 # ---- Applying site configuration --------------------------------------------
 
-step "Applying site configuration"
-SSL_MODULE_ENABLED=0
-rollback() {
-  warn "Rolling back configuration and certificates"
-  if (( SSL_MODULE_ENABLED )); then a2dismod ssl >>"$LOG_FILE" 2>&1 || true; fi
-  if (( ${#BACKUP_OF[@]} > 0 )); then
-    for path in "${!BACKUP_OF[@]}"; do
-      cp -p "${BACKUP_OF[$path]}" "$path"
-    done
-  fi
+BACKUP_DIR="/var/backups/keyvault-acme-update/$(date +%Y%m%d%H%M%S)-$$"
+declare -A BACKUP_OF=() PUBLISHED=() CHANGED_TLS=()
+TEMP_FILE=""
+
+remove_key_backups() {
+  local path
+  for path in "${!BACKUP_OF[@]}"; do
+    if [[ "$path" == */privkey.pem ]]; then
+      shred -u "${BACKUP_OF[$path]}" 2>/dev/null || rm -f -- "${BACKUP_OF[$path]}" \
+        || warn "Could not remove private key backup in $BACKUP_DIR"
+    fi
+  done
 }
 
+publish_file() {
+  local source="$1" path="$2" mode="${3:-}" backup
+  [[ ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] || fail "Unsafe destination: $path"
+  if [[ -f "$path" ]]; then
+    backup="$BACKUP_DIR/${path//\//_}"
+    [[ ! -e "$backup" ]] || fail "Backup name collision: $path"
+    cp -p -- "$path" "$backup"
+    BACKUP_OF["$path"]="$backup"
+  fi
+  # Rename on the destination filesystem so a failed write never truncates a live file.
+  TEMP_FILE=$(mktemp "${path%/*}/.kvrenewal.XXXXXXXX")
+  if [[ -n "$mode" ]]; then
+    install -m "$mode" -o root -g root "$source" "$TEMP_FILE"
+  else
+    cp -p -- "$path" "$TEMP_FILE"
+    cat "$source" > "$TEMP_FILE"
+  fi
+  PUBLISHED["$path"]="$source"
+  mv -fT -- "$TEMP_FILE" "$path"
+  TEMP_FILE=""
+}
+
+rollback() {
+  local path failed=0 restore
+  echo "Rolling back configuration and certificates" >&2
+  if [[ -n "$TEMP_FILE" ]]; then rm -f -- "$TEMP_FILE" || failed=1; fi
+  for path in "${!PUBLISHED[@]}"; do
+    if [[ -L "$path" ]]; then failed=1; continue; fi
+    if [[ -n "${BACKUP_OF[$path]:-}" ]] && cmp -s "$path" "${BACKUP_OF[$path]}"; then continue; fi
+    if [[ ! -e "$path" && -z "${BACKUP_OF[$path]:-}" ]]; then continue; fi
+    if ! cmp -s "$path" "${PUBLISHED[$path]}"; then
+      echo "Refusing to overwrite a concurrent change: $path" >&2
+      failed=1
+    elif [[ -n "${BACKUP_OF[$path]:-}" ]]; then
+      restore=$(mktemp "${path%/*}/.kvrestore.XXXXXXXX") || { failed=1; continue; }
+      if ! cp -p -- "${BACKUP_OF[$path]}" "$restore" || ! mv -fT -- "$restore" "$path"; then
+        rm -f -- "$restore"
+        failed=1
+      fi
+    else
+      rm -f -- "$path" || failed=1
+    fi
+  done
+  if (( SSL_MODULE_ENABLED )); then a2dismod ssl >>"$LOG_FILE" 2>&1 || failed=1; fi
+  if (( CONFIG_OK )); then "${APACHE_BIN:-nginx}" -t >>"$LOG_FILE" 2>&1 || failed=1; fi
+  if (( RELOAD_ATTEMPTED && !failed )); then
+    if (( !CONFIG_OK )) || ! systemctl reload "$WEB_SERVICE" >>"$LOG_FILE" 2>&1; then failed=1; fi
+  fi
+  (( !failed ))
+}
+
+step "Installing certificates"
+ERROR_CATEGORY=InstallationFailed
+install -d -m 0700 -o root -g root "$BACKUP_DIR"
+TRANSACTION=1
+for host in "${STALE_HOSTS[@]}"; do
+  cert="${CERT_BY_HOST[$host]}"
+  target_dir="$CERT_DIR/$host"
+  [[ ! -L "$target_dir" ]] || fail "Refusing symlinked certificate directory: $target_dir"
+  install -d -m 0750 -o root -g root "$target_dir"
+  publish_file "$TMP_DIR/$cert.fullchain.pem" "$target_dir/fullchain.pem" 0644
+  publish_file "$TMP_DIR/$cert.privkey.pem" "$target_dir/privkey.pem" 0600
+  info "Installed: $target_dir"
+done
+
+step "Applying site configuration"
+ERROR_CATEGORY=ConfigurationFailed
 for conf in "${PENDING_FILES[@]:-}"; do
   [[ -n "$conf" ]] || continue
-  backup_file "$conf"
-  cat "${STAGED[$conf]}" > "$conf"
+  cmp -s "$conf" "${ORIGINAL[$conf]}" || fail "Config changed during renewal: $conf"
+  publish_file "${STAGED[$conf]}" "$conf"
+  CHANGED_TLS["${FILE_HOST[$conf]}"]=1
   info "Applied: $conf"
 done
 
@@ -739,11 +945,10 @@ if [[ "$WEB_SERVER" == "apache" ]] && (( ${#APPENDED_FILES[@]} > 0 )); then
   if "$APACHE_BIN" -M 2>/dev/null | grep -q ssl_module; then
     info "mod_ssl already enabled"
   elif command -v a2enmod >/dev/null 2>&1; then
-    a2enmod ssl >>"$LOG_FILE" 2>&1 || { rollback; fail "a2enmod ssl failed, see $LOG_FILE"; }
+    a2enmod ssl >>"$LOG_FILE" 2>&1 || fail "a2enmod ssl failed, see $LOG_FILE"
     SSL_MODULE_ENABLED=1
     info "Enabled mod_ssl (also adds Listen 443 via ports.conf)"
   else
-    rollback
     fail "mod_ssl is not loaded and a2enmod is unavailable - install it (e.g. 'dnf install mod_ssl') and re-run"
   fi
 
@@ -762,14 +967,14 @@ cat "$TMP_DIR/posttest.txt" >> "$LOG_FILE"
 
 if (( ! CONFIG_TEST_OK )); then
   if (( CONFIG_OK )); then
-    rollback
-    fail "$WEB_SERVER config test failed after applying changes, rolled back: $(grep -m1 -iE 'emerg|error|syntax' "$TMP_DIR/posttest.txt" || true)"
+    fail "$WEB_SERVER config test failed after applying changes: $(grep -m1 -iE 'emerg|error|syntax' "$TMP_DIR/posttest.txt" || true)"
   fi
   # The config was already failing before this run, so the new certificates are
   # kept and only the reload is skipped
+  TRANSACTION=0
+  PENDING=${#STALE_HOSTS[@]}
   warn "Certificates installed, but $WEB_SERVER config was already invalid before this run"
   warn "Fix the config and run 'systemctl reload $WEB_SERVER' to activate them"
-  step "Done"
   exit 1
 fi
 success "Configuration applied and config test passed"
@@ -777,32 +982,27 @@ success "Configuration applied and config test passed"
 # ---- Reloading web server ---------------------------------------------------
 
 step "Reloading $WEB_SERVER"
-if [[ "$WEB_SERVER" == "nginx" ]]; then
-  WEB_SERVICE=nginx
-else
-  WEB_SERVICE=$(systemctl list-units --type=service --all --no-legend 'apache2.service' 'httpd.service' 2>/dev/null | awk '{print $1}' | head -n1)
-  WEB_SERVICE="${WEB_SERVICE:-apache2}"
-fi
+ERROR_CATEGORY=ReloadFailed
 
 # A stopped server is not a failure - the certificates are in place and will be
 # picked up whenever it is started, so there is nothing to roll back
-if ! systemctl is-active --quiet "$WEB_SERVICE"; then
+if ! service_running; then
+  PENDING=${#STALE_HOSTS[@]}
   warn "$WEB_SERVICE is not running, skipping reload - certificates are installed and will apply on next start"
-elif systemctl reload "$WEB_SERVICE" >>"$LOG_FILE" 2>&1; then
-  success "$WEB_SERVER reloaded"
 else
-  rollback
-  fail "$WEB_SERVER reload failed, see $LOG_FILE"
+  RELOAD_ATTEMPTED=1
+  systemctl reload "$WEB_SERVICE" >>"$LOG_FILE" 2>&1 || fail "$WEB_SERVER reload failed, see $LOG_FILE"
+  success "$WEB_SERVER reloaded"
+  verify_tls
+  UPDATED=${#STALE_HOSTS[@]}
 fi
+TRANSACTION=0
+ERROR_CATEGORY=""
 
 # Config backups are kept for post-mortem, but a superseded private key must not
 # linger on disk once the replacement is confirmed live
 if (( ${#BACKUP_OF[@]} > 0 )); then
-  for path in "${!BACKUP_OF[@]}"; do
-    case "$path" in
-      *privkey.pem) shred -u "${BACKUP_OF[$path]}" 2>/dev/null || rm -f "${BACKUP_OF[$path]}" ;;
-    esac
-  done
+  remove_key_backups
   info "Previous files backed up to $BACKUP_DIR"
 fi
 find /var/backups/keyvault-acme-update -mindepth 1 -maxdepth 1 -type d -mtime +30 \
@@ -823,4 +1023,4 @@ for host in "${MATCHED_HOSTS[@]}"; do
   detail "expires      ${CERT_EXPIRY[$cert]} (${CERT_DAYS[$cert]} days)"
 done
 echo
-success "Updated ${#STALE_HOSTS[@]} host(s) across ${#TARGET_FILES[@]} site config(s), $WEB_SERVER reloaded"
+success "Updated $UPDATED host(s), $PENDING pending activation, $TLS_VERIFIED verified by live TLS"

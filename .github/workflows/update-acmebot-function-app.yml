@@ -26,9 +26,7 @@ on:
         type: string
         default: ""
 
-permissions:
-  id-token: write
-  contents: read
+permissions: {}
 
 concurrency:
   group: acmebot-update-${{ inputs.subscriptionId }}-${{ inputs.resourceGroupName }}-${{ inputs.functionAppName }}
@@ -41,12 +39,33 @@ env:
 jobs:
   update-function-app:
     name: Update Acmebot
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      SUBSCRIPTION_ID: ${{ inputs.subscriptionId }}
+      RESOURCE_GROUP: ${{ inputs.resourceGroupName }}
+      FUNCTION_APP_NAME: ${{ inputs.functionAppName }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate Azure target
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$SUBSCRIPTION_ID" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ||
+                ! "$RESOURCE_GROUP" =~ ^[[:alnum:]_.()-]{1,90}$ || "$RESOURCE_GROUP" == *. ||
+                ! "$FUNCTION_APP_NAME" =~ ^[[:alnum:]][[:alnum:]-]{0,58}[[:alnum:]]$ ]]; then
+            echo "::error::Invalid subscription ID, resource group or Function App name."
+            exit 1
+          fi
 
       - name: Resolve and validate Acmebot version
         id: version
@@ -70,13 +89,12 @@ jobs:
 
             releaseEndpoint="repos/${ACMEBOT_REPO}/releases/tags/${releaseTag}"
           else
-            echo "::error::'${requestedVersion}' is not valid."
             echo "::error::Specify 'latest' or a version such as '5.0.0' or 'v5.0.0'."
             exit 1
           fi
 
-          if ! releaseJson=$(gh api "$releaseEndpoint" 2>/dev/null); then
-            echo "::error::The requested Acmebot release could not be found."
+          if ! releaseJson=$(gh api "$releaseEndpoint"); then
+            echo "::error::Could not retrieve the requested Acmebot release."
             echo "::error::Check https://github.com/${ACMEBOT_REPO}/releases for available versions."
             exit 1
           fi
@@ -84,13 +102,14 @@ jobs:
           resolvedTag=$(jq -r '.tag_name' <<< "$releaseJson")
           targetVersion="${resolvedTag#v}"
 
-          if [[ ! "$targetVersion" =~ ^5\. ]]; then
-            echo "::error::Release '${resolvedTag}' is not an Acmebot v5 release."
+          if [[ ! "$resolvedTag" =~ ^v5\.[0-9]+\.[0-9]+$ ]] ||
+             ! jq -e '.draft == false and .prerelease == false' <<< "$releaseJson" >/dev/null; then
+            echo "::error::Expected a stable Acmebot v5 release."
             echo "::error::Acmebot v4 deployments must use the v4-to-v5 migration process."
             exit 1
           fi
 
-          if ! jq -e '.assets[]? | select(.name == "acmebot.zip")' \
+          if ! jq -e 'any(.assets[]?; .name == "acmebot.zip" and .state == "uploaded")' \
             <<< "$releaseJson" >/dev/null; then
             echo "::error::Release '${resolvedTag}' does not contain the required acmebot.zip asset."
             exit 1
@@ -114,10 +133,6 @@ jobs:
       - name: Check Function App
         id: preflight
         shell: bash
-        env:
-          SUBSCRIPTION_ID: ${{ inputs.subscriptionId }}
-          RESOURCE_GROUP: ${{ inputs.resourceGroupName }}
-          FUNCTION_APP_NAME: ${{ inputs.functionAppName }}
         run: |
           set -euo pipefail
 
@@ -135,22 +150,19 @@ jobs:
             exit 1
           fi
 
-          workerRuntime=$(az functionapp config appsettings list \
-            --subscription "$SUBSCRIPTION_ID" \
-            --resource-group "$RESOURCE_GROUP" \
-            --name "$FUNCTION_APP_NAME" \
-            --query "[?name=='FUNCTIONS_WORKER_RUNTIME'].value | [0]" \
-            --output tsv 2>/dev/null || true)
-
-          if [[ "$workerRuntime" == "dotnet" ]]; then
-            echo "::error::This appears to be an Acmebot v4 Function App."
-            echo "::error::Migrate it to Acmebot v5 before using this update workflow."
-            exit 1
+          workerRuntime=$(jq -r '.functionAppConfig.runtime.name // empty' <<< "$functionApp")
+          if [[ -z "$workerRuntime" ]]; then
+            workerRuntime=$(az functionapp config appsettings list \
+              --subscription "$SUBSCRIPTION_ID" \
+              --resource-group "$RESOURCE_GROUP" \
+              --name "$FUNCTION_APP_NAME" \
+              --query "[?name=='FUNCTIONS_WORKER_RUNTIME'].value | [0]" \
+              --output tsv)
           fi
 
-          if [[ -z "$workerRuntime" ]]; then
-            workerRuntime="Not reported"
-            echo "::warning::The Function App worker runtime was not reported."
+          if [[ "$workerRuntime" != "dotnet-isolated" ]]; then
+            echo "::error::Cannot confirm the dotnet-isolated runtime. Verify the app or migrate Acmebot v4 before updating."
+            exit 1
           fi
 
           echo "Function App '${FUNCTION_APP_NAME}' found in '${RESOURCE_GROUP}'."
@@ -158,8 +170,6 @@ jobs:
           echo "Worker runtime: ${workerRuntime}"
 
           {
-            echo "resource_group=${RESOURCE_GROUP}"
-            echo "resource_id=${resourceId}"
             echo "resource_kind=${resourceKind}"
             echo "worker_runtime=${workerRuntime}"
           } >> "$GITHUB_OUTPUT"
@@ -168,9 +178,6 @@ jobs:
         id: deploy
         shell: bash
         env:
-          SUBSCRIPTION_ID: ${{ inputs.subscriptionId }}
-          RESOURCE_GROUP: ${{ steps.preflight.outputs.resource_group }}
-          FUNCTION_APP_NAME: ${{ inputs.functionAppName }}
           TARGET_VERSION: ${{ steps.version.outputs.target_version }}
         run: |
           set -euo pipefail
@@ -189,7 +196,6 @@ jobs:
             --output json)
 
           provisioningState=$(jq -r '.properties.provisioningState' <<< "$deploymentResult")
-          packageUri=$(jq -r '.properties.outputs.appPackageUri.value // empty' <<< "$deploymentResult")
 
           if [[ "$provisioningState" != "Succeeded" ]]; then
             echo "::error::Deployment completed with state '${provisioningState}'."
@@ -201,27 +207,38 @@ jobs:
           {
             echo "deployment_name=${deploymentName}"
             echo "provisioning_state=${provisioningState}"
-            echo "package_uri=${packageUri}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Report
         if: always()
         shell: bash
+        env:
+          RESOURCE_KIND: ${{ steps.preflight.outputs.resource_kind }}
+          WORKER_RUNTIME: ${{ steps.preflight.outputs.worker_runtime }}
+          REQUESTED: ${{ steps.version.outputs.requested }}
+          RESOLVED: ${{ steps.version.outputs.tag }}
+          DEPLOYMENT: ${{ steps.deploy.outputs.deployment_name }}
+          STATE: ${{ steps.deploy.outputs.provisioning_state }}
+          RESULT: ${{ job.status }}
         run: |
+          if [[ "$RESULT" != success && -z "$REQUESTED" ]]; then
+            echo "Target or release validation did not complete ($RESULT)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           {
             echo "## Acmebot Function App Update"
             echo ""
             echo "| Field | Value |"
             echo "|---|---|"
-            echo "| Function App | ${{ inputs.functionAppName }} |"
-            echo "| Subscription | ${{ inputs.subscriptionId }} |"
-            echo "| Resource Group | ${{ steps.preflight.outputs.resource_group }} |"
-            echo "| Resource Kind | ${{ steps.preflight.outputs.resource_kind }} |"
-            echo "| Worker Runtime | ${{ steps.preflight.outputs.worker_runtime }} |"
-            echo "| Requested Version | ${{ steps.version.outputs.requested }} |"
-            echo "| Resolved Version | ${{ steps.version.outputs.tag }} |"
-            echo "| Deployment | ${{ steps.deploy.outputs.deployment_name }} |"
-            echo "| ARM Deployment State | ${{ steps.deploy.outputs.provisioning_state }} |"
+            echo "| Function App | $FUNCTION_APP_NAME |"
+            echo "| Subscription | $SUBSCRIPTION_ID |"
+            echo "| Resource Group | $RESOURCE_GROUP |"
+            echo "| Resource Kind | $RESOURCE_KIND |"
+            echo "| Worker Runtime | $WORKER_RUNTIME |"
+            echo "| Requested Version | $REQUESTED |"
+            echo "| Resolved Version | $RESOLVED |"
+            echo "| Deployment | $DEPLOYMENT |"
+            echo "| ARM Deployment State | $STATE |"
             echo "| Runtime Health Check | Not performed — Flex Consumption/private networking |"
-            echo "| Workflow Result | ${{ job.status }} |"
+            echo "| Workflow Result | $RESULT |"
           } >> "$GITHUB_STEP_SUMMARY"

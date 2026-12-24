@@ -1,0 +1,13 @@
+// A newer successful run supersedes old expiry events, even if it has no expiry events.
+let Expiry = Renewal
+| where Code in (1003, 1004)
+| extend Hostname = tostring(Payload.Certificate.Hostname), ExpiresUtc = todatetime(Payload.Certificate.ExpiresUtc)
+| where isnotempty(Hostname) and isnotnull(ExpiresUtc)
+| join kind=leftouter (
+    Runs | where Code in (1000, 1001)
+    | summarize arg_max(TimeGenerated, RunId) by Computer
+    | project Computer, LastSuccess = TimeGenerated, SuccessfulRun = RunId
+) on Computer
+| where isnull(LastSuccess) or RunId == SuccessfulRun or TimeGenerated >= LastSuccess
+| summarize arg_max(TimeGenerated, *) by Computer, Hostname
+| project TimeGenerated, Computer, OS, Hostname, ExpiresUtc, RunId;

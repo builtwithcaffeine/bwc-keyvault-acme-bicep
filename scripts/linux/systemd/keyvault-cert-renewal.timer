@@ -1,11 +1,11 @@
 [Unit]
-Description=Daily Azure Key Vault TLS certificate renewal
+Description=Three-hourly Azure Key Vault TLS certificate renewal
 Documentation=https://github.com/builtwithcaffeine/bwc-keyvault-acme-bicep
 
 [Timer]
-OnCalendar=daily
-# Spreads load across the fleet so every VM does not hit Key Vault at 00:00
-RandomizedDelaySec=4h
+OnCalendar=*-*-* 00,03,06,09,12,15,18,21:00:00
+RandomizedDelaySec=30min
+AccuracySec=1s
 # Runs on boot if the machine was off when the timer was due
 Persistent=true
 Unit=keyvault-cert-renewal.service

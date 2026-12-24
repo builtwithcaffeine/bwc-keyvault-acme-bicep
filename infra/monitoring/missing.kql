@@ -1,0 +1,6 @@
+let Missing = print Names = parse_json(base64_decode_tostring('__INVENTORY__'))
+| mv-expand Name = Names to typeof(string)
+| project Computer = tolower(Name)
+| where isnotempty(Computer)
+| distinct Computer
+| join kind=leftanti (Runs | where TimeGenerated >= ago(8h) | distinct Computer) on Computer;

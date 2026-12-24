@@ -13,6 +13,7 @@ This repository contains a public, repeatable deployment baseline. It supports t
 - Managed identity authentication without storage connection strings
 - Optional hub-and-spoke peering and cross-subscription resource references
 - Application Insights and Log Analytics integration
+- Optional VM-side certificate deployment for [Windows IIS](scripts/windows/README.md) and [Linux nginx or Apache](scripts/linux/README.md)
 - Repeatable deployment with Bicep and PowerShell
 
 ## Deployed resources
@@ -24,6 +25,7 @@ The create flow provisions:
 - Key Vault
 - Storage Account and private endpoints
 - Log Analytics workspace
+- Optional [certificate renewal monitoring](infra/monitoring/README.md): a dedicated workspace, shared Windows/Linux data collection rule, workbook and configurable alerts
 - Workspace-based Application Insights
 - Linux Flex Consumption Function App running .NET Isolated Acmebot
 - Acmebot package through OneDeploy
@@ -79,6 +81,7 @@ Review `infra/create/param.main.bicepparam` and set:
 - `azurePublicDnsZones` and optional `azurePrivateDnsZones`
 - `acmeContacts`, `acmeEndpoint`, and `acmeBotRenewBeforeExpiry`
 - `acmebotReleaseTag` (`latest` or a pinned version such as `5.1.4`)
+- `enableRenewalMonitoring` (default `false`) for the separate [VM renewal workspace, DCR, workbook and optional alerts](infra/monitoring/README.md)
 
 For hub/spoke deployments, verify that all six private DNS zones already exist in the configured private DNS subscription and resource group.
 
@@ -122,6 +125,8 @@ After the platform exists, use `infra/update/` to redeploy only the Acmebot pack
 
 ## Operations checklist
 
+**Optional Azure CLI maintenance:** after piloting renewal, configure the separate [Windows task](scripts/windows/README.md#azure-cli-maintenance) or [Linux timer](scripts/linux/README.md#azure-cli-maintenance). Every Sunday at 01:00 local time plus up to 15 minutes, it checks the latest stable `Azure/azure-cli` GitHub release. This changes the **machine-wide CLI**, including for unrelated workloads. Use only one update owner and test on a disposable VM first. Three-hourly certificate polling remains independent. Deploy the updated [monitoring rules](infra/monitoring/README.md#alert-rules) and test P1 delivery before enabling unattended upgrades.
+
 After deployment:
 
 - Enable and enforce Function App Authentication through Microsoft Entra ID
@@ -131,12 +136,26 @@ After deployment:
 - Confirm renewal execution and failures in Application Insights
 - Confirm private endpoint DNS resolution from the integrated Function App network
 
-Useful checks:
+### Rolling out certificate renewal to VMs
+
+Acmebot renews certificates **in Key Vault**. The VM scripts independently poll Key Vault and apply changes to the web server. Bicep does not install the scripts, schedule them or associate VMs with the data collection rule (DCR).
+
+Both supplied schedules start at 00:00 local time and repeat every three hours with up to 30 minutes of random delay. Under normal conditions, allow up to about 3.5 hours between checks, plus processing time. A certificate published at 01:00 should be picked up at 03:00–03:30. Updates can happen during business hours.
+
+1. **Prepare a pilot VM per platform.** Check the VM's own Key Vault DNS and network route, managed identity access to read certificates and secrets, and trust in the issuing CA. Use a certificate trusted by the pilot for live TLS checks; an ACME staging certificate is normally untrusted.
+2. **Preview before activation.** Follow the [Windows](scripts/windows/README.md#usage) or [Linux](scripts/linux/README.md#usage) guide. A preview can perform setup and authentication but does not exercise private-key installation or activation.
+3. **Update the schedule as well as the script.** Preserve local settings. Reimport the [Windows task](scripts/windows/README.md#running-on-a-schedule) or update both [Linux units](scripts/linux/README.md#running-on-a-schedule). On Linux confirm the local TLS listener matches `TLS_ENDPOINT` before enabling the timer.
+4. **Verify a real rotation on the pilot.** Compare the certificate served for each hostname with the expected Key Vault version. Confirm the next run performs no unnecessary update. Review warnings and pending activation even when the process exits successfully.
+5. **Enable monitoring in stages.** If using [renewal monitoring](infra/monitoring/README.md), start with the workspace, DCR and workbook. Associate the VMs manually and confirm non-preview summaries in `Event` or `Syslog`. Configure alert routing and add the observed `Computer` values only after upgrading daily schedules. The missing-run rule checks for eight hours of silence.
+
+Before rollout, run both renewal and Azure CLI maintenance tests using the [Windows Pester instructions](scripts/windows/README.md#testing-and-validation) and [Linux Bash instructions](scripts/linux/README.md#local-tests). These offline tests simulate package changes. Use disposable VMs for real upgrades and recovery, Azure permissions, live web server changes, AMA ingestion and notification delivery.
+
+### Azure platform checks
 
 ```powershell
 az deployment sub list --query "[0].{name:name,state:properties.provisioningState,timestamp:properties.timestamp}" -o table
-az functionapp config appsettings list -g <resource-group> -n <function-app-name> -o table
-az network private-dns link vnet list -g <private-dns-resource-group> -z privatelink.vaultcore.azure.net -o table
+az functionapp config appsettings list -g '<resource-group>' -n '<function-app-name>' -o table
+az network private-dns link vnet list -g '<private-dns-resource-group>' -z privatelink.vaultcore.azure.net -o table
 ```
 
 ## Security and design notes
@@ -162,6 +181,12 @@ az network private-dns link vnet list -g <private-dns-resource-group> -z private
 │  │  ├─ Invoke-AzDeployment.ps1
 │  │  ├─ main.bicep
 │  │  └─ param.main.bicepparam
+│  ├─ monitoring/
+│  │  ├─ README.md
+│  │  ├─ main.bicep
+│  │  ├─ alerts.bicep
+│  │  ├─ workbook.bicep
+│  │  └─ *.kql
 │  ├─ update/
 │  │  ├─ README.md
 │  │  ├─ Invoke-AzDeployment.ps1
@@ -178,16 +203,21 @@ az network private-dns link vnet list -g <private-dns-resource-group> -z private
 
 ## Continuous integration
 
-- `validate-bicep.yml` builds the create and update entrypoints, modules, and parameter files.
-- PSRule for Azure runs against `infra/` using the `Azure.Default` baseline.
+- [Validate Bicep](.github/workflows/validate-bicep.yml) builds deployment entrypoints, modules and parameter files. Changes to monitoring KQL, Bicep configuration and PSRule options also trigger validation. PSRule findings are advisory; inspect the job summary and logs.
+- `validate-windows-renewal.yml` runs both offline Windows Pester suites and requires at least 90% command coverage for the renewal script. The Linux Bash suites run locally, not in this workflow.
+- PSRule for Azure uses the `Azure.Default` baseline and [repository exclusions](.github/ps-rule.yaml).
 - Renovate tracks AVM Bicep module versions.
 - Dependabot tracks GitHub Actions versions.
-- `check-acmebot-release.yml` monitors upstream Acmebot releases.
+- [Check Acmebot Release](.github/workflows/check-acmebot-release.yml) runs daily at 06:17 UTC or manually from `main`. It proposes only newer stable v5 tags with an uploaded `acmebot.zip`. It compiles the updated create parameters and update template, verifies the bot PR's commit tree and parent, then requests approval from the GitHub App and enables squash auto-merge for that head.
+- [Update Acmebot Function App](.github/workflows/update-acmebot-function-app.yml) is a separate manual deployment from `main`. It requires Azure OIDC (`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`), a subscription GUID, resource group and Function App name. It checks for `dotnet-isolated` before deploying. A successful ARM deployment does not confirm application health.
+
+For automated release PRs, allow Actions to create PRs, enable squash merging and auto-merge, and configure `PR_APPROVE_APP_CLIENT_ID` and `PR_APPROVE_APP_PRIVATE_KEY` for a GitHub App with pull request write access to this repository. Protect `main` with required reviews and dismiss stale approvals on new commits. Without required protections, GitHub can merge immediately. Check that required workflows actually run for bot-created PRs: `GITHUB_TOKEN` events may require approval or not start follow-up runs, and path-filtered checks can remain pending. Enable repository-level automatic branch deletion if merged PR events do not trigger cleanup.
 
 ## Related documentation
 
 - [Create deployment](infra/create/README.md)
 - [Update deployment](infra/update/README.md)
+- [Renewal monitoring and alert configuration](infra/monitoring/README.md)
 - [OneDeploy module](infra/modules/app/site/extension/README.md)
 - [Microsoft Graph modules](infra/modules/microsoft-graph/readme.md)
 - [Linux renewal script](scripts/linux/README.md)

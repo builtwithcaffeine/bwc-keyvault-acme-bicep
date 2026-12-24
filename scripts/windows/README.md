@@ -131,7 +131,7 @@ On failure the script restores only touched bindings and published CCS files. It
 | `-CleanupOldCertificates` | Opt in to removing expired managed certificates from `LocalMachine\My` |
 | `-CertificateRetentionDays` | Days after expiry before optional cleanup, default 30 (1-3650) |
 | `-JsonLog` | Append one structured run summary to the daily JSON Lines file |
-| `-EventLog` | Send the structured summary to the Windows Application log (register the source first) |
+| `-EventLog` | Write the run summary and non-preview expiry alerts to the Windows Application log. Automatically register the source on first use. Enabled in the supplied task. |
 | `-UseExitCodes` | Return stage-specific process exit codes; enabled in the supplied scheduled task |
 | `-DryRun` | Report what would change without installing or binding anything |
 
@@ -161,12 +161,12 @@ Check `Outcome`, `Rollback` and `TlsVerified` in the summary record. Host counts
 
 ## Testing and validation
 
-Run the offline check from this directory in PowerShell 7 on Windows with Pester 5.7.1 installed. This uses the CI coverage threshold and temporarily removes Azure CLI from the test session's PATH:
+Run both offline suites from `scripts\windows` in a fresh PowerShell 7 session on Windows with Pester 5.7.1 installed. This uses the CI coverage threshold and temporarily removes Azure CLI from the test session's PATH:
 
 ```powershell
 Import-Module Pester -RequiredVersion 5.7.1 -ErrorAction Stop
 $config = New-PesterConfiguration
-$config.Run.Path = '.\tests\Invoke-KeyVaultCertRenewal.Tests.ps1'
+$config.Run.Path = '.\tests'
 $config.Run.PassThru = $true
 $config.CodeCoverage.Enabled = $true
 $config.CodeCoverage.Path = '.\Invoke-KeyVaultCertRenewal.ps1'
@@ -182,7 +182,9 @@ try {
 } finally {
     $env:Path = $originalPath
 }
-if ($result.Result -ne 'Passed' -or !$result.TotalCount) { throw 'Renewal checks failed or no tests ran' }
+if ($result.Result -ne 'Passed' -or !$result.TotalCount -or $result.PassedCount -ne $result.TotalCount) {
+    throw 'Offline tests failed, were skipped or did not run'
+}
 if ($result.CodeCoverage.CoveragePercent -lt 90) { throw 'Renewal command coverage is below 90%' }
 ```
 
@@ -195,7 +197,11 @@ binding parsing. Mocked store checks cover stale secondary bindings, missing
 private keys, and CCS file and flag mismatches. Certificate fixtures exercise
 invalid dates, mismatched SANs, and reuse of a shared wildcard.
 
-Coverage includes the entire script in the denominator. The tests exercise parameter
+The [maintenance suite](tests/AzureCliMaintenance.Tests.ps1) simulates GitHub, Azure CLI and MSI operations. It checks digest and publisher rejection, preflight failures, missing rollback material, quarantine, interrupted upgrades, successful upgrades and recovery. It does not install packages or validate a real Microsoft signature.
+
+The 90% CI threshold measures [the renewal script](Invoke-KeyVaultCertRenewal.ps1) only, not [the maintenance helper](AzureCliMaintenance.ps1). To measure both together locally, set `$config.CodeCoverage.Path = '.\Invoke-KeyVaultCertRenewal.ps1', '.\AzureCliMaintenance.ps1'` before running Pester. This produces a combined percentage, not separate coverage figures.
+
+The renewal tests exercise parameter
 binding and dispatch with a stubbed run, use temporary directories for log rotation
 and success markers, and simulate Event Log writes. No elevation is needed.
 The [Windows renewal workflow](../../.github/workflows/validate-windows-renewal.yml)
@@ -262,7 +268,13 @@ bindings before restoring the lab; a failed test does not guarantee rollback.
 
 ## Running on a schedule
 
-[KeyVaultCertRenewal.xml](KeyVaultCertRenewal.xml) runs `powershell.exe` as LOCAL SYSTEM and expects **`C:\CertRenewal\Invoke-KeyVaultCertRenewal.ps1`**. If you use a different folder, update both `-File` and `WorkingDirectory` before importing. The task is scheduled daily at midnight with up to four hours of random delay. It requires network availability, catches up after downtime, ignores overlapping starts and requests up to three retries one hour apart after failure.
+The supplied task uses `-UseExitCodes -EventLog` and registers the Application event source automatically on first run. For an existing task, add `-EventLog` to its action while preserving the vault and identity settings. Replacing the script alone does not update the task. Remove `-EventLog` if local event reporting is not wanted.
+
+[KeyVaultCertRenewal.xml](KeyVaultCertRenewal.xml) runs `powershell.exe` as LOCAL SYSTEM and expects **`C:\CertRenewal\Invoke-KeyVaultCertRenewal.ps1`**. If you use a different folder, update both `-File` and `WorkingDirectory` before importing.
+
+ACMEbot renews certificates in Key Vault independently. Windows polls at **00:00, 03:00, 06:00, 09:00, 12:00, 15:00, 18:00 and 21:00** server local time, each with up to 30 minutes of random delay. A certificate published at 01:00 should be detected at 03:00-03:30. Under normal conditions, allow up to 3.5 hours between scheduled starts, plus processing time. Updates can occur during business hours; there is no maintenance window.
+
+Eight scheduled checks per day increase Key Vault metadata requests and log volume compared with daily polling. When everything is current, the script skips private-key downloads, configuration backups and IIS updates. The task requires network availability, catches up after downtime, ignores overlapping starts and requests up to three retries one hour apart after failure. Retries can coincide with the next scheduled check.
 
 The task limit is one hour. Update existing tasks separately; replacing the script does not change a previously imported ten-minute limit. The script checks its budget between operations. Before installation it requires 60 seconds for recovery plus two full TLS passes (activation and rollback) across the targeted bindings when IIS is running. If time runs short during changes, it attempts rollback without applying the deadline to recovery itself. This does not interrupt an in-flight IIS or filesystem operation. Size the task for the number of bindings and configured TLS timeout.
 
@@ -283,9 +295,21 @@ schtasks /create /tn "KeyVaultCertRenewal" /xml "KeyVaultCertRenewal.xml"
 
 If the VM has more than one managed identity, add `-ClientId <guid>` to the `<Arguments>` line in the XML before importing, or set `AZURE_CLIENT_ID` as a machine environment variable.
 
-Verify:
+**Upgrading an existing task:** copying the XML to disk does not change registered triggers. Export the current task, review its action and preserve any custom paths, vault, identity or CCS wrapper in the new XML before replacing the definition. Run from an elevated PowerShell session:
 
 ```powershell
+Export-ScheduledTask -TaskName 'KeyVaultCertRenewal' |
+  Set-Content -LiteralPath .\KeyVaultCertRenewal.previous.xml -Encoding Unicode
+# After reviewing and merging local settings:
+Register-ScheduledTask -TaskName 'KeyVaultCertRenewal' `
+  -Xml (Get-Content .\KeyVaultCertRenewal.xml -Raw) -Force
+```
+
+Verify the eight triggers and next run. The optional manual start performs a real renewal check and can update IIS:
+
+```powershell
+(Get-ScheduledTask -TaskName 'KeyVaultCertRenewal').Triggers |
+  Select-Object StartBoundary, RandomDelay, Enabled
 Get-ScheduledTaskInfo -TaskName 'KeyVaultCertRenewal'   # next run time, last result
 Start-ScheduledTask -TaskName 'KeyVaultCertRenewal'     # run now
 Get-Content C:\ProgramData\KeyVaultCertRenewal\keyvault-cert-renewal.log -Tail 50
@@ -309,7 +333,21 @@ The supplied task uses `-UseExitCodes`. Update existing tasks to pick up that ar
 
 PowerShell startup and parameter errors can occur before the script can report a stage.
 
-Daily is deliberate for 90-day certificates: it gives roughly 75 attempts before expiry, and runs where nothing changed exit early without ever reading the secret.
+## Azure CLI maintenance
+
+This optional job updates the **machine-wide** Microsoft x64 MSI, not a private copy. Do not enable it alongside another CLI updater. It runs as SYSTEM on Sundays at 01:00 local time with up to 15 minutes of jitter, catches up after downtime and shares the renewal mutex. It does not renew certificates or request a reboot.
+
+1. Use a supported Microsoft x64 MSI installation with `az.cmd` under `C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin` on the machine PATH. Allow HTTPS to the GitHub API, GitHub release downloads and redirects, Microsoft trust services and Key Vault. Both current and target releases must offer x64 MSIs with GitHub SHA-256 digests and valid Microsoft signatures.
+2. Place [the renewal script](Invoke-KeyVaultCertRenewal.ps1) and [maintenance helper](AzureCliMaintenance.ps1) together in `C:\CertRenewal`. Restrict writes to Administrators and SYSTEM. Set machine variables `KEY_VAULT_NAME` and `AZURE_CLI_PROBE_CERTIFICATE` (an existing certificate name, not a hostname). Optionally set `AZURE_CLIENT_ID` for a user-assigned identity. Alternatively append `-KeyVaultName kv-example -ProbeCertificateName site-example-com` and optionally `-ClientId <guid>` to the maintenance XML action. Confirm SYSTEM sees the settings.
+3. After pilot approval, register the [separate task](KeyVaultCertMaintenance.xml) from an elevated PowerShell session in this directory:
+
+```powershell
+Register-ScheduledTask -TaskName 'KeyVaultCertMaintenance' -Xml (Get-Content .\KeyVaultCertMaintenance.xml -Raw) -Force
+```
+
+`-MaintainAzureCli` is a live operation, incompatible with `-DryRun`. It checks the CLI version, managed identity login and certificate metadata read (no secret download), stages both verified packages, upgrades only to a newer stable version and repeats the checks. A failed upgrade attempts recovery to the previous version and rechecks access. Only compliant or upgraded runs return success. Check Application events from `KeyVaultCertRenewal` and the [alert guide](../../infra/monitoring/README.md#alert-rules).
+
+Under `C:\ProgramData\KeyVaultCertRenewal`, `cli-upgrade.failed` quarantines the recovered target until a different release appears. `cli-upgrade.pending` blocks all further upgrades. Disable maintenance, inspect the run and retained MSI directory, repair the approved CLI if necessary, and verify version, managed identity and certificate access as SYSTEM before clearing a pending marker. Clear a quarantine manually only for an approved retry. The [offline tests](tests/AzureCliMaintenance.Tests.ps1) mock MSI, GitHub and Azure interactions; pilot a real upgrade and rollback before fleet rollout.
 
 ## Safety behaviour
 
@@ -318,7 +356,7 @@ Daily is deliberate for 90-day certificates: it gives roughly 75 attempts before
 - **Rollback.** The script checks for binding changes before writing, restores individual flags and certificate associations on failure, and never automatically copies the full IIS snapshot over live configuration. Unexpected flags or a conflicting thumbprint can require manual recovery. Avoid simultaneous edits to managed bindings or CCS files.
 - **Single instance.** A global mutex prevents overlapping runs. Normal exits and exceptions release it and clear decoded PFX buffers. Forced process termination cannot guarantee cleanup.
 - **Retention.** Old machine certificates are kept by default. Keep `managed-<thumbprint>.txt` files in the protected log directory: they record the thumbprints of managed certificates. A blank friendly name alone never authorizes deletion. With `-CleanupOldCertificates`, successful running-IIS store runs (including already-current runs) prune only certificates with a matching ownership record or legacy marker, past their expiry retention period and not bound to IIS. This cannot detect non-IIS consumers such as WinRM or RDP. Leave cleanup off on shared hosts. Dry runs do not prune.
-- **Expiry alerting.** A certificate that matches locally but expires within 14 days raises a warning - that indicates the ACME issuance side has stopped renewing, which this script cannot fix.
+- **Expiry alerting.** A selected Key Vault certificate within 14 days of expiry raises a warning even when it is about to be installed. Check ACME issuance separately. The renewal script deploys certificates; it does not issue replacements.
 
 ## Backups
 
@@ -342,24 +380,53 @@ The console shows the run ID only at startup and in the execution summary. The t
 
 The console separates stages with a blank line and uses cyan for stages (`==>`), gray for information, dark gray for details, green for success (`OK`), yellow for warnings (`!!`) and red for failures (`XX`). The timestamped log stays plain text without extra blank lines. The log directory is ACL'd to SYSTEM and Administrators only, since it names every host and vault the machine touches.
 
-Version 2.0.0 uses the same `RunId` in text logs, structured records and backup names. File logging starts only after directory permissions are set. Structured records include the version, computer, UTC start and finish, `DurationMs`, `StageMilliseconds`, last stage, outcome, exit code, rollback status and counters. They omit CLI output, exceptions, passwords and certificate material.
+Version 2.1.0 uses the same `RunId` in text logs, structured records and backup names. File logging starts only after directory permissions are set. Structured records include the version, computer, UTC start and finish, `DurationMs`, `StageMilliseconds`, last stage, outcome, exit code, rollback status and counters. They omit CLI output, exceptions, passwords and certificate material.
 
 - `last-success.json` is written even without `-JsonLog`. It records the latest completed run with at least one updated or unchanged host, not necessarily a new installation or a live TLS check. Skipped hosts and warnings can coexist with success. Failed, empty, dry-run and pending-activation runs leave the previous record intact.
 - `-JsonLog` appends one record per run to `keyvault-cert-renewal-yyyyMMdd.jsonl`. Dated JSON and text archives older than 30 days are pruned at startup.
-- `-EventLog` writes Application event **1000** for normal completion, **1001** for warnings, skipped hosts or pending activation, and **1002** for failures. Reporting errors generate warnings without rolling back a verified update or replacing the renewal failure.
 
-Register the event source once in elevated Windows PowerShell 5.1 before enabling `-EventLog`:
+### Structured run records
 
-```powershell
-New-EventLog -LogName Application -Source KeyVaultCertRenewal
-```
+JSON Lines, the success marker and the summary event share these additional fields:
+
+| Field | Meaning |
+| --- | --- |
+| `KeyVaultName` | Explicit or discovered vault, null if not yet known. |
+| `ErrorCategory`, `ErrorMessage` | Stable category and sanitised description based on the exit code, null on success. Use `Stage` and `RunId` to find local diagnostics. Incomplete rollback takes precedence over the triggering failure. |
+| `Certificates` | One record per discovered hostname, not per port. Empty if discovery did not run. |
+| `Certificates[].Hostname`, `Status` | Host and result, e.g. `Updated`, `Unchanged`, `WouldUpdate`, `PendingActivation`, `Skipped`, `Failed`, `RolledBack` or `RollbackIncomplete`. `NotChecked` or `Matched` can remain when processing stops early. |
+| `Certificates[].ExpiresUtc`, `DaysRemaining` | Expiry of the selected **Key Vault** certificate in UTC and remaining days rounded up, or null when unavailable. This is not the expiry of a restored certificate after rollback. |
+| `Certificates[].TlsVerified` | True only after live verification completes for the applicable bindings. False can mean the check was not requested, not completed or failed. Top-level `TlsVerified` counts successful binding checks. |
+
+### Windows Application events
+
+The script writes locally, without a workspace ID, ingestion credential or dependency on Azure CLI login for event delivery. **This does not configure Azure Monitor or send notifications.** The optional [cross-platform DCR and renewal workspace](../../infra/monitoring/README.md) collect all six IDs from the `KeyVaultCertRenewal` source in the Application log once Azure Monitor Agent is installed and the VM is associated with the rule.
+
+| ID | Windows level | Meaning |
+| --- | --- | --- |
+| 1000 | Information | Run completed without warnings or skips |
+| 1001 | Warning | Warnings, skipped hosts or pending activation |
+| 1002 | Error | Failed run, except incomplete rollback |
+| 1003 | Warning | Selected certificate expires in more than 7 and at most 14 days |
+| 1004 | Error | Selected certificate expires within 7 days or is already expired |
+| 1005 | Error | Incomplete rollback (exit 9); inspect the server before retrying |
+
+Count only **1000, 1001, 1002 and 1005** as run summaries. Ignore `DryRun: true` for scheduled-run monitoring. A non-preview run can also emit one expiry event per affected hostname, including for an unchanged certificate. These events carry `Computer`, `Version`, `RunId`, `KeyVaultName` and a single `Certificate` object. They can recur on each run; a shared wildcard may generate events for multiple hostnames. Expiry events do not change the renewal exit code.
+
+For summaries longer than 30,000 characters the Windows event retains the run fields and reports `CertificatesOmitted` with an empty `Certificates` array. Enable `-JsonLog` to retain the complete local record. Reporting failures warn without reversing a verified deployment or masking a renewal failure.
+
+No manual registration is required. With `-EventLog`, the elevated script checks for `KeyVaultCertRenewal` at startup, including during a dry run. It creates the source in Application if missing and reuses it thereafter. If registration fails or the source belongs to another log, the script warns and skips event reporting for that run without changing the existing source or interrupting renewal. Without `-EventLog`, it does not check or create the source.
 
 Preview reporting and inspect the latest record:
 
 ```powershell
 .\Invoke-KeyVaultCertRenewal.ps1 -DryRun -JsonLog -EventLog
 $daily = "C:\ProgramData\KeyVaultCertRenewal\keyvault-cert-renewal-$(Get-Date -Format yyyyMMdd).jsonl"
-Get-Content -LiteralPath $daily -Tail 1 | ConvertFrom-Json
+$run = Get-Content -LiteralPath $daily -Tail 1 | ConvertFrom-Json
+$run.Certificates | Format-Table Hostname, Status, ExpiresUtc, DaysRemaining, TlsVerified
+Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'KeyVaultCertRenewal' } -MaxEvents 20 |
+    Where-Object { $_.Properties[0].Value -like "*$($run.RunId)*" } |
+    Select-Object TimeCreated, Id, LevelDisplayName, Message
 ```
 
 ## Troubleshooting

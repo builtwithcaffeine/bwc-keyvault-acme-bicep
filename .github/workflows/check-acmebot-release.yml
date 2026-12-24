@@ -2,18 +2,17 @@ name: Check Acmebot Release
 
 on:
   schedule:
-    - cron: '0 6 * * *' # Daily at 06:00 UTC
+    - cron: '17 6 * * *' # Avoid the top-of-hour scheduling peak (UTC).
   workflow_dispatch: {}
   pull_request:
+    branches: [main]
     types: [closed]
 
 concurrency:
-  group: check-acmebot-release
+  group: check-acmebot-release-${{ github.event.pull_request.number || 'check' }}
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 env:
   ACMEBOT_REPO: polymind-inc/acmebot
@@ -21,11 +20,17 @@ env:
 
 jobs:
   check-acmebot-release:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Get latest Acmebot release
         id: latest
@@ -33,9 +38,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          tag=$(gh api "repos/${ACMEBOT_REPO}/releases/latest" --jq '.tag_name')
-          if [[ ! "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Unexpected or empty tag_name from GitHub API: '${tag}'"
+          release=$(gh api "repos/${ACMEBOT_REPO}/releases/latest")
+          tag=$(jq -er '.tag_name' <<< "$release")
+          if [[ ! "$tag" =~ ^v5\.[0-9]+\.[0-9]+$ ]] ||
+             ! jq -e '.draft == false and .prerelease == false and any(.assets[]?; .name == "acmebot.zip" and .state == "uploaded")' <<< "$release" >/dev/null; then
+            echo "::error::Expected a stable Acmebot v5 release with an uploaded acmebot.zip."
             exit 1
           fi
           version="${tag#v}"
@@ -46,17 +53,21 @@ jobs:
         id: current
         run: |
           set -euo pipefail
-          current=$(grep -oP "(?<=^param acmebotReleaseTag = ')[^']+" "$PARAM_FILE")
-          if [[ -z "$current" ]]; then
-            echo "::error::Could not find acmebotReleaseTag in ${PARAM_FILE}"
+          current=$(sed -n "s/^param acmebotReleaseTag = '\\([^']*\\)'$/\\1/p" "$PARAM_FILE")
+          if [[ ! "$current" =~ ^5\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected one numeric Acmebot v5 pin in ${PARAM_FILE}"
             exit 1
           fi
           echo "version=${current}" >> "$GITHUB_OUTPUT"
 
       - name: Compare versions
         id: compare
+        env:
+          CURRENT: ${{ steps.current.outputs.version }}
+          LATEST: ${{ steps.latest.outputs.version }}
         run: |
-          if [ "${{ steps.latest.outputs.version }}" != "${{ steps.current.outputs.version }}" ]; then
+          set -euo pipefail
+          if [[ "$LATEST" != "$CURRENT" ]] && printf '%s\n' "$CURRENT" "$LATEST" | sort -V -C; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -64,10 +75,12 @@ jobs:
 
       - name: Update bicepparam file
         if: steps.compare.outputs.changed == 'true'
+        env:
+          LATEST: ${{ steps.latest.outputs.version }}
         run: |
           set -euo pipefail
-          sed -i "s/^param acmebotReleaseTag = '${{ steps.current.outputs.version }}'$/param acmebotReleaseTag = '${{ steps.latest.outputs.version }}'/" "$PARAM_FILE"
-          grep -qF "param acmebotReleaseTag = '${{ steps.latest.outputs.version }}'" "$PARAM_FILE"
+          sed -i "s/^param acmebotReleaseTag = '[0-9.]*'$/param acmebotReleaseTag = '${LATEST}'/" "$PARAM_FILE"
+          grep -qxF "param acmebotReleaseTag = '${LATEST}'" "$PARAM_FILE"
 
       - name: Update changelog
         if: steps.compare.outputs.changed == 'true'
@@ -80,7 +93,7 @@ jobs:
           entryfile=$(mktemp)
           {
             printf '## %s - %s\n\n' "$RELEASE_TAG" "$(date -u +%Y-%m-%d)"
-            printf -- '- Bumped `acmebotReleaseTag` from `%s` to `%s`.\n' "$FROM_VERSION" "$TO_VERSION"
+            printf -- "- Bumped \`acmebotReleaseTag\` from \`%s\` to \`%s\`.\n" "$FROM_VERSION" "$TO_VERSION"
             printf -- '- [Release notes](https://github.com/%s/releases/tag/%s)\n\n\n' "$ACMEBOT_REPO" "$RELEASE_TAG"
           } > "$entryfile"
           # Insert above the newest existing release heading rather than at a fixed line offset
@@ -104,12 +117,14 @@ jobs:
 
       - name: Build & validate Bicep templates
         if: steps.compare.outputs.changed == 'true'
+        id: validate
         run: |
           set -euo pipefail
-          az bicep build --file infra/create/main.bicep --outfile /tmp/create.main.json
-          echo "✅ infra/create/main.bicep built successfully"
-          az bicep build --file infra/update/main.bicep --outfile /tmp/update.main.json
-          echo "✅ infra/update/main.bicep built successfully"
+          az bicep build-params --file "$PARAM_FILE" --stdout > /dev/null
+          az bicep build --file infra/update/main.bicep --stdout > /dev/null
+          git add -- "$PARAM_FILE" CHANGELOG.md
+          tree=$(git write-tree)
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
 
       - name: Create pull request
         if: steps.compare.outputs.changed == 'true'
@@ -117,6 +132,10 @@ jobs:
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          base: main
+          add-paths: |
+            infra/create/param.main.bicepparam
+            CHANGELOG.md
           commit-message: "[GitHub Bot]: bump acmebotReleaseTag to ${{ steps.latest.outputs.version }}"
           title: "[GitHub Bot]: bump Acmebot release to ${{ steps.latest.outputs.tag }}"
           body: |
@@ -126,24 +145,34 @@ jobs:
 
             `CHANGELOG.md` has been updated with this release entry.
 
-            The Bicep templates were successfully built against this version, so this PR will auto-merge once required checks pass.
+            The create parameters and update template compiled successfully. Automated approval checks the submitted commit against the validated files.
           branch: update/acmebot-${{ steps.latest.outputs.version }}
           delete-branch: true
           labels: dependencies
           reviewers: smoonlee
 
-      - name: Enable auto-merge
-        if: steps.compare.outputs.changed == 'true' && steps.cpr.outputs.pull-request-number
+      - name: Verify bot pull request and validated commit
+        if: steps.cpr.outputs.pull-request-number
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+          HEAD_SHA: ${{ steps.cpr.outputs.pull-request-head-sha }}
+          EXPECTED_TREE: ${{ steps.validate.outputs.tree }}
+          VERSION: ${{ steps.latest.outputs.version }}
         run: |
           set -euo pipefail
-          gh pr merge "${{ steps.cpr.outputs.pull-request-number }}" --auto --squash --repo "${{ github.repository }}"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg branch "update/acmebot-$VERSION" --arg sha "$HEAD_SHA" '
+              .state == "open" and .user.login == "github-actions[bot]" and .base.ref == "main" and
+              .head.repo.full_name == $repo and .head.ref == $branch and .head.sha == $sha'
+          gh api "repos/$GITHUB_REPOSITORY/git/commits/$HEAD_SHA" |
+            jq -e --arg tree "$EXPECTED_TREE" --arg base "$GITHUB_SHA" '
+              .tree.sha == $tree and [.parents[].sha] == [$base]'
 
       - name: Generate approval token
         # A dedicated GitHub App (installed on this repo) provides a bot identity distinct
         # from github-actions[bot], since GitHub blocks an actor from approving its own PR.
-        if: steps.compare.outputs.changed == 'true' && steps.cpr.outputs.pull-request-number
+        if: steps.cpr.outputs.pull-request-number
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
@@ -151,29 +180,53 @@ jobs:
           private-key: ${{ secrets.PR_APPROVE_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
+          permission-pull-requests: write
 
       - name: Auto-approve pull request
-        if: steps.compare.outputs.changed == 'true' && steps.cpr.outputs.pull-request-number
+        if: steps.cpr.outputs.pull-request-number
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+          HEAD_SHA: ${{ steps.cpr.outputs.pull-request-head-sha }}
         run: |
           set -euo pipefail
-          gh pr review "${{ steps.cpr.outputs.pull-request-number }}" --approve --repo "${{ github.repository }}"
+          gh api --silent "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
+            -f event=APPROVE -f commit_id="$HEAD_SHA"
+
+      - name: Enable auto-merge for the verified commit
+        if: steps.cpr.outputs.pull-request-number
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+          HEAD_SHA: ${{ steps.cpr.outputs.pull-request-head-sha }}
+        run: gh pr merge "$PR_NUMBER" --auto --squash --match-head-commit "$HEAD_SHA" --repo "$GITHUB_REPOSITORY"
 
   delete-merged-acmebot-branch:
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.merged == true &&
+      github.event.pull_request.user.login == 'github-actions[bot]' &&
       startsWith(github.event.pull_request.head.ref, 'update/acmebot-') &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
     steps:
       - name: Delete merged Acmebot branch
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BRANCH: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          [[ "$BRANCH" =~ ^update/acmebot-5\.[0-9]+\.[0-9]+$ ]]
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/$BRANCH" \
+            --jq ".[] | select(.ref == \"refs/heads/$BRANCH\") | .object.sha")
+          if [[ "$current" != "$HEAD_SHA" ]]; then
+            echo "Branch already removed or changed; skipping deletion."
+            exit 0
+          fi
           gh api --method DELETE \
             "repos/${GITHUB_REPOSITORY}/git/refs/heads/${BRANCH}"
           echo "Deleted merged branch: ${BRANCH}"

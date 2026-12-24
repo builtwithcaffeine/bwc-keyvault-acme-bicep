@@ -1,5 +1,5 @@
 # PSRule for Azure configuration.
-# Excludes rules that conflict with documented design choices in README.md ("Known design choices in this repo").
+# See "Security and design notes" in README.md for these exclusions.
 input:
   pathIgnore:
     - '**/*.test.bicep'
